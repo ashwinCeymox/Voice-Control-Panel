@@ -1,6 +1,6 @@
 # ==============================================================================
 # Dockerfile for local-tts (Kokoro TTS)
-# Replicates scripts/setup.sh Linux install using uv + saghul/local-tts
+# Replicates scripts/setup.sh:138 Linux install using uv from local local-tts/
 # ==============================================================================
 FROM python:3.12-slim
 
@@ -11,20 +11,21 @@ ENV PYTHONUNBUFFERED=1 \
     HF_HUB_ENABLE_HF_TRANSFER=0 \
     PATH="/app/local-tts/.venv/bin:${PATH}"
 
+# espeak-ng + libespeak-ng1 (pulls espeak-ng-data) + libespeak-ng-dev + sox per scripts/lib/services.sh:198
 RUN apt-get update && apt-get install -y --no-install-recommends \
     espeak-ng \
     libespeak-ng1 \
+    libespeak-ng-dev \
+    sox \
     curl \
-    git \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /app
+COPY local-tts/ /app/local-tts/
+WORKDIR /app/local-tts
 
 RUN pip install --no-cache-dir --break-system-packages uv \
-    && git clone --depth 1 https://github.com/saghul/local-tts.git /app/local-tts \
-    && cd /app/local-tts \
-    && if [ -n "${TTS_EXTRA}" ]; then uv sync --extra "${TTS_EXTRA}"; else uv sync; fi
+    && if [ -n "$TTS_EXTRA" ]; then uv sync --extra "$TTS_EXTRA"; else uv sync; fi
 
 EXPOSE 8880
 
