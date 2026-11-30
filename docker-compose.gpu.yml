@@ -1,0 +1,36 @@
+# GPU override: `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build`
+services:
+  localai:
+    image: localai/localai:v2.26.0-cublas-cuda12
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  kokoro-tts:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.tts
+      args:
+        TTS_EXTRA: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  sherpa:
+    environment:
+      - STREAMING_STT_PROVIDER=cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

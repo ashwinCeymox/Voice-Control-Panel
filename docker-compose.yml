@@ -1,28 +1,149 @@
-version: "3.8"
-
 services:
-  voice-agent:
+
+  localai:
+    image: localai/localai:v2.26.0
+    # GPU variant: use `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up`
+    volumes:
+      - ./models:/models
+    environment:
+      - ADDRESS=0.0.0.0:8080
+      - MODELS_PATH=/models
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - voice-net
+
+  kokoro-tts:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.tts
+    volumes:
+      - ./models:/app/models
+    command: ["local-tts", "server", "--host", "0.0.0.0", "--port", "8880",
+              "--disable-pocket", "--disable-kitten", "--disable-qwen"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8880/v1/models"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - voice-net
+
+  sherpa:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: local-voice-agent
-    restart: unless-stopped
-    ports:
-      - "8000:8000"
-    environment:
-      - APP_ENV=production
-      - GATEWAY_HOST=0.0.0.0
-      - GATEWAY_PORT=8000
-      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      target: python-base
+    command: ["python", "-m", "services.streaming_stt.server",
+              "--host", "0.0.0.0", "--port", "8088"]
     volumes:
-      - voice_data:/app/data
       - ./models:/app/models
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/health/live"]
-      interval: 15s
-      timeout: 3s
-      retries: 3
-      start_period: 10s
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8088/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - voice-net
 
-volumes:
-  voice_data:
+  bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: python-base
+    entrypoint: ["/usr/local/bin/entrypoint-bridge.sh"]
+    environment:
+      - STREAMING_BRIDGE_HOST=0.0.0.0
+      - STREAMING_BRIDGE_PORT=8089
+      - STREAMING_BRIDGE_INTERNAL_TOKEN=${STREAMING_BRIDGE_INTERNAL_TOKEN:-}
+      - STREAMING_NATIVE_ENGINE_THREADS=${STREAMING_NATIVE_ENGINE_THREADS:-4}
+      - STREAMING_NATIVE_OMP_NUM_THREADS=${STREAMING_NATIVE_OMP_NUM_THREADS:-}
+    volumes:
+      - ./models:/app/models
+      - ./data:/app/data
+      - ./backends:/app/backends:ro
+    command: ["python", "-m", "services.streaming_bridge.server"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8089/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    depends_on:
+      localai:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - voice-net
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: python-base
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - GATEWAY_HOST=0.0.0.0
+      - GATEWAY_PORT=8000
+      - LOCALAI_BASE_URL=http://localai:8080
+      - LOCAL_TTS_HTTP_BASE_URL=http://kokoro-tts:8880
+      - LOCAL_TTS_WS_BASE_URL=ws://kokoro-tts:8880
+      - STREAMING_STT_URL=http://sherpa:8088
+      - STREAMING_STT_WS_URL=ws://sherpa:8088/ws
+      - STREAMING_BRIDGE_URL=http://bridge:8089
+      - STREAMING_BRIDGE_WS_URL=ws://bridge:8089/ws
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    # Note: when running `--profile caddy`, set GATEWAY_DIRECT_PORT=8001 (or remove ports) so Caddy owns :8000
+    ports:
+      - "${GATEWAY_DIRECT_PORT:-8000}:8000"
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+      - ./backends:/app/backends:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    depends_on:
+      localai:
+        condition: service_healthy
+      kokoro-tts:
+        condition: service_healthy
+      sherpa:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - voice-net
+
+  # Optional: Caddy reverse proxy (`GATEWAY_DIRECT_PORT=8001 docker compose --profile caddy up`)
+  caddy:
+    image: caddy:2-alpine
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      - "${GATEWAY_PORT:-8000}:8000"
+    depends_on:
+      gateway:
+        condition: service_healthy
+    profiles:
+      - caddy
+    restart: unless-stopped
+    networks:
+      - voice-net
+
+networks:
+  voice-net:
+    driver: bridge

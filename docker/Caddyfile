@@ -1,0 +1,50 @@
+{
+    auto_https off
+    servers {
+        timeouts {
+            read_header 10s
+            idle 2m
+        }
+    }
+}
+
+:8000 {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        Permissions-Policy "microphone=(self), camera=(), geolocation=(), payment=()"
+        -Server
+    }
+
+    @blocked path /metrics /metrics/* /docs /docs/* /redoc /redoc/* /openapi.json
+    handle @blocked {
+        respond 404
+    }
+
+    redir /voicecontrolpanel /voicecontrolpanel/ 308
+
+    @panel path /voicecontrolpanel/*
+    handle @panel {
+        basic_auth {
+            admin {$PANEL_BASIC_AUTH_HASH:$2a$14$defaultAdminPlaceholderHashChangeMe}
+        }
+        reverse_proxy gateway:8000
+    }
+
+    handle {
+        request_body {
+            max_size 25MB
+        }
+        reverse_proxy gateway:8000 {
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Real-IP {remote_host}
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 300s
+            }
+        }
+    }
+}

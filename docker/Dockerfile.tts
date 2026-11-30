@@ -1,0 +1,31 @@
+# ==============================================================================
+# Dockerfile for local-tts (Kokoro TTS)
+# Replicates scripts/setup.sh Linux install using uv + saghul/local-tts
+# ==============================================================================
+FROM python:3.12-slim
+
+ARG TTS_EXTRA=""
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HF_HUB_ENABLE_HF_TRANSFER=0 \
+    PATH="/app/local-tts/.venv/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    espeak-ng \
+    libespeak-ng1 \
+    curl \
+    git \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir --break-system-packages uv \
+    && git clone --depth 1 https://github.com/saghul/local-tts.git /app/local-tts \
+    && cd /app/local-tts \
+    && if [ -n "${TTS_EXTRA}" ]; then uv sync --extra "${TTS_EXTRA}"; else uv sync; fi
+
+EXPOSE 8880
+
+CMD ["local-tts", "server", "--host", "0.0.0.0", "--port", "8880", "--disable-pocket", "--disable-kitten", "--disable-qwen"]
