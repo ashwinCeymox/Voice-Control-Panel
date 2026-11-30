@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -115,7 +116,17 @@ async def shutdown_event() -> None:
 
 
 def verify_loopback(client_host: Optional[str]) -> bool:
-    return client_host in ("127.0.0.1", "::1", "localhost", "testclient")
+    allowed = {"127.0.0.1", "::1", "localhost", "testclient"}
+    extra = os.environ.get("STREAMING_BRIDGE_TRUSTED_HOSTS", "")
+    if extra:
+        allowed.update(h.strip() for h in extra.split(",") if h.strip())
+    if client_host in allowed:
+        return True
+    # Allow RFC1918 private subnets (Docker bridge networks)
+    try:
+        return ipaddress.ip_address(client_host).is_private
+    except (ValueError, TypeError):
+        return False
 
 
 def verify_token(token: Optional[str]) -> bool:
@@ -435,5 +446,6 @@ def start_server(host: str = "127.0.0.1", port: int = 8089) -> None:
 
 
 if __name__ == "__main__":
+    host = os.environ.get("STREAMING_BRIDGE_HOST", "127.0.0.1")
     port = int(os.environ.get("STREAMING_BRIDGE_PORT", "8089"))
-    start_server(port=port)
+    start_server(host=host, port=port)
