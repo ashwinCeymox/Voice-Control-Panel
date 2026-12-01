@@ -614,3 +614,40 @@ def test_calibrate_dynamic_model_discovery(monkeypatch):
     assert cal.get_llm_model("http://127.0.0.1:8080", cli_override="mistral:7b") == "mistral:7b"
     assert cal.get_stt_model("http://127.0.0.1:8080", cli_override="parakeet-eou") == "parakeet-eou"
     assert cal.get_tts_voice("http://127.0.0.1:8880", cli_override="bf_emma") == "bf_emma"
+
+
+@pytest.mark.asyncio
+async def test_calibration_prints_summary_and_verdict(tmp_path, monkeypatch, capsys):
+    """Calibration prints CALIBRATION RESULTS and CALIBRATION VERDICT to stdout."""
+    import services.streaming_bridge.calibrate as cal
+    from services.streaming_bridge.engines.fake_engine import FakeStreamingEngine
+
+    real_sleep = cal.asyncio.sleep
+
+    async def fake_turn(client, base_url, tts_url, headers, **kwargs):
+        return (20.0, 15.0, 35.0)
+
+    class FastFakeEngine(FakeStreamingEngine):
+        def __init__(self, *args, **kwargs):
+            super().__init__(feed_latency_s=0.0, finalize_latency_s=0.0)
+
+    monkeypatch.setenv("LOCALAI_LLM_MODEL", "test-llm")
+    monkeypatch.setattr(cal, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(cal, "run_voice_turn", fake_turn)
+    monkeypatch.setattr(cal, "ParakeetNativeEngine", FastFakeEngine)
+    monkeypatch.setattr(cal, "resolve_parakeet_library", lambda: str(tmp_path / "libparakeet.so"))
+    monkeypatch.setattr(cal, "inspect_host_service_threads", lambda: [])
+    monkeypatch.setattr(cal.asyncio, "sleep", lambda s: real_sleep(0.001))
+
+    res = await cal.run_calibration(
+        model="parakeet-cpp-realtime_eou_120m-v1",
+        model_path="fake.gguf",
+        turns=2,
+        min_chunks=10,
+    )
+    out = capsys.readouterr().out
+    assert "CALIBRATION RESULTS" in out
+    assert "CALIBRATION VERDICT:" in out
+    assert "chunk_p95:" in out
+    assert res["measurements"]["llm_median_ms"] == 20.0
+    assert res["measurements"]["tts_median_ms"] == 15.0

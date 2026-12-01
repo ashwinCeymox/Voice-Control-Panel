@@ -24,6 +24,7 @@ import logging
 import os
 from pathlib import Path
 import platform
+import statistics
 import sys
 import time
 import wave
@@ -383,6 +384,92 @@ def _load_stream_only_chunks(wav_path: Optional[str]) -> Tuple[List[bytes], str]
     return chunks, "synthetic_16khz_sine_5s"
 
 
+def print_calibration_summary(
+    *,
+    result_data: Dict[str, Any],
+    turn_latencies: List[float],
+    llm_latencies: List[float],
+    tts_latencies: List[float],
+    total_duration_s: float,
+    error_count: int,
+    model_info: Dict[str, str],
+) -> None:
+    """Print calibration results summary with metrics and PASS/FAIL verdict."""
+    host_info = result_data.get("host", {})
+    m = result_data.get("measurements", {})
+    mode = result_data.get("calibration_mode", "unknown")
+
+    def _p95(vals: List[float]) -> float:
+        ordered = sorted(vals)
+        return ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
+
+    print("\n" + "=" * 70)
+    print(f"CALIBRATION RESULTS ({mode})")
+    print("=" * 70)
+
+    print(f"\nHost: {host_info.get('cpu_model', 'unknown')}")
+    print(f"GPU: {'Yes' if host_info.get('has_gpu') == 'True' else 'No (CPU-bound)'}")
+    print(f"Cores: {host_info.get('cores', 'unknown')}")
+
+    print(f"\nSTT Model: {model_info.get('stt', 'unknown')}")
+    if model_info.get("llm"):
+        print(f"LLM Model: {model_info['llm']}")
+    if model_info.get("tts"):
+        print(f"TTS Voice: {model_info['tts']}")
+
+    total_turns = m.get("turns_completed", len(turn_latencies))
+    print(f"\nTotal duration: {total_duration_s:.1f}s")
+    if mode != "stream-only":
+        print(f"Total voice turns: {total_turns}")
+        print(f"Errors: {error_count}")
+
+    if turn_latencies:
+        med = statistics.median(turn_latencies)
+        p95 = _p95(turn_latencies)
+        print("\n--- Voice Turn Latency (end-to-end) ---")
+        print(f"  median:  {med:.1f} ms")
+        print(f"  p95:     {p95:.1f} ms")
+        print(f"  mean:    {statistics.mean(turn_latencies):.1f} ms")
+        print(f"  min:     {min(turn_latencies):.1f} ms")
+        print(f"  max:     {max(turn_latencies):.1f} ms")
+
+    if llm_latencies:
+        print("\n--- LLM Latency ---")
+        print(f"  median:  {statistics.median(llm_latencies):.1f} ms")
+        print(f"  p95:     {_p95(llm_latencies):.1f} ms")
+
+    if tts_latencies:
+        print("\n--- TTS Latency ---")
+        print(f"  median:  {statistics.median(tts_latencies):.1f} ms")
+        print(f"  p95:     {_p95(tts_latencies):.1f} ms")
+
+    if "chunk_p95_ms" in m:
+        chunk_p50 = float(m.get("chunk_p50_ms", 0.0))
+        chunk_p95 = float(m.get("chunk_p95_ms", 0.0))
+        rtf = float(m.get("rtf", chunk_p50 / 160.0 if chunk_p50 > 0 else 0.0))
+        print("\n--- Streaming STT Metrics ---")
+        print(f"  chunk_p50:        {chunk_p50:.2f} ms")
+        print(f"  chunk_p95:        {chunk_p95:.2f} ms  (need < 160 ms)")
+        print(f"  RTF (p50/160ms):  {rtf:.2f}      (need < 1.0)")
+        if "overflow_count" in m:
+            print(f"  overflow_count:   {m['overflow_count']}         (need 0)")
+        if "catchup_lag_p95_ms" in m:
+            print(f"  catchup_lag_p95:  {m['catchup_lag_p95_ms']:.2f} ms")
+        print(f"  admitted_streams: {result_data.get('admitted_streams', 0)}         (need >= 1)")
+
+    print("\n" + "=" * 70)
+    passed = bool(result_data.get("passed", False))
+    if passed:
+        print("CALIBRATION VERDICT: ✅ PASSED")
+        print(f"  {result_data.get('verdict_reason', 'Thresholds met')}")
+    else:
+        print("CALIBRATION VERDICT: ❌ FAILED")
+        print(f"  - {result_data.get('verdict_reason', 'Thresholds failed')}")
+        if error_count > 0:
+            print(f"  - errors={error_count} (need 0)")
+    print("=" * 70)
+
+
 async def run_calibration(
     model: Optional[str] = None,
     model_path: Optional[str] = None,
@@ -402,9 +489,11 @@ async def run_calibration(
     if mode not in ("unpaused", "paused", "stream-only"):
         raise ValueError(f"Unsupported calibration mode: {mode!r}")
 
+    run_t0 = time.monotonic()
     eff_stt_model = get_stt_model(base_url, cli_override=model)
     eff_llm_model = get_llm_model(base_url, cli_override=llm_model) if mode != "stream-only" else (llm_model or "")
     eff_tts_voice = get_tts_voice(tts_url, cli_override=tts_voice) if mode != "stream-only" else (tts_voice or "")
+    model_info = {"stt": eff_stt_model, "llm": eff_llm_model, "tts": eff_tts_voice}
 
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     host_info = get_host_fingerprint()
@@ -488,12 +577,15 @@ async def run_calibration(
 
         chunk_p50 = float(np.median(chunk_times_ms)) if chunk_times_ms else 0.0
         chunk_p95 = float(np.percentile(chunk_times_ms, 95)) if chunk_times_ms else 0.0
+        total_duration_s = time.monotonic() - run_t0
         measurements = {
             "wav_source": wav_source,
             "chunk_p50_ms": round(chunk_p50, 2),
             "chunk_p95_ms": round(chunk_p95, 2),
+            "rtf": round(chunk_p50 / 160.0, 2) if chunk_p50 > 0 else 0.0,
             "chunk_samples": len(chunk_times_ms),
             "overflow_count": overflow_count,
+            "total_duration_s": round(total_duration_s, 2),
             "transcript": transcript,
         }
         if bg_error is not None:
@@ -535,6 +627,15 @@ async def run_calibration(
         out_path = get_calibration_file_path(eff_stt_model)
         with open(out_path, "w") as f:
             json.dump(result_data, f, indent=2)
+        print_calibration_summary(
+            result_data=result_data,
+            turn_latencies=[],
+            llm_latencies=[],
+            tts_latencies=[],
+            total_duration_s=total_duration_s,
+            error_count=1 if bg_error else 0,
+            model_info=model_info,
+        )
         return result_data
 
     chunk_bytes = b"\x00\x05" * 2560  # 160 ms @ 16kHz PCM16
@@ -544,17 +645,21 @@ async def run_calibration(
     overflow_count = 0
     baseline_times: List[float] = []
     stream_times: List[float] = []
+    llm_times: List[float] = []
+    tts_times: List[float] = []
+    error_count = 0
     bg_error: Optional[str] = None
     voice_turn_active = False
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         for i in range(turns):
             try:
-                _, _, tot = await run_voice_turn(
+                dur_llm, dur_tts, tot = await run_voice_turn(
                     client, base_url, tts_url, headers, llm_model=eff_llm_model, tts_voice=eff_tts_voice
                 )
                 baseline_times.append(tot)
             except Exception as e:
+                error_count += 1
                 logger.warning("Baseline turn %d error: %s", i + 1, e)
 
         base_med = float(np.median(baseline_times)) if baseline_times else 0.0
@@ -620,11 +725,14 @@ async def run_calibration(
                     t_p0 = time.perf_counter()
                     await scheduler.set_voice_busy(True)
                     try:
-                        _, _, tot = await run_voice_turn(
-                    client, base_url, tts_url, headers, llm_model=eff_llm_model, tts_voice=eff_tts_voice
-                )
+                        dur_llm, dur_tts, tot = await run_voice_turn(
+                            client, base_url, tts_url, headers, llm_model=eff_llm_model, tts_voice=eff_tts_voice
+                        )
                         stream_times.append(tot)
+                        llm_times.append(dur_llm)
+                        tts_times.append(dur_tts)
                     except Exception as e:
+                        error_count += 1
                         logger.warning("Paused 1-stream turn %d error: %s", i + 1, e)
                     finally:
                         await scheduler.set_voice_busy(False)
@@ -677,11 +785,14 @@ async def run_calibration(
                         break
                     voice_turn_active = True
                     try:
-                        _, _, tot = await run_voice_turn(
-                    client, base_url, tts_url, headers, llm_model=eff_llm_model, tts_voice=eff_tts_voice
-                )
+                        dur_llm, dur_tts, tot = await run_voice_turn(
+                            client, base_url, tts_url, headers, llm_model=eff_llm_model, tts_voice=eff_tts_voice
+                        )
                         stream_times.append(tot)
+                        llm_times.append(dur_llm)
+                        tts_times.append(dur_tts)
                     except Exception as e:
+                        error_count += 1
                         logger.warning("1-stream turn %d error: %s", i + 1, e)
                     finally:
                         voice_turn_active = False
@@ -804,10 +915,32 @@ async def run_calibration(
             "verdict_reason": verdict_reason,
         }
 
+    total_duration_s = time.monotonic() - run_t0
+    measurements["error_count"] = error_count
+    measurements["total_duration_s"] = round(total_duration_s, 2)
+    if "chunk_p50_ms" in measurements:
+        cp50 = float(measurements.get("chunk_p50_ms", 0.0))
+        measurements["rtf"] = round(cp50 / 160.0, 2) if cp50 > 0 else 0.0
+    if llm_times:
+        measurements["llm_median_ms"] = round(float(np.median(llm_times)), 1)
+        measurements["llm_p95_ms"] = round(float(np.percentile(llm_times, 95)), 1)
+    if tts_times:
+        measurements["tts_median_ms"] = round(float(np.median(tts_times)), 1)
+        measurements["tts_p95_ms"] = round(float(np.percentile(tts_times, 95)), 1)
+
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     out_path = get_calibration_file_path(eff_stt_model)
     with open(out_path, "w") as f:
         json.dump(result_data, f, indent=2)
+    print_calibration_summary(
+        result_data=result_data,
+        turn_latencies=stream_times,
+        llm_latencies=llm_times,
+        tts_latencies=tts_times,
+        total_duration_s=total_duration_s,
+        error_count=error_count,
+        model_info=model_info,
+    )
     return result_data
 
 
