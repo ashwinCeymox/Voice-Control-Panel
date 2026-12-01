@@ -46,10 +46,9 @@ def _find_parakeet_yaml_config(model_id: str) -> Optional[str]:
 def is_native_parakeet_eligible(model_id: Optional[str]) -> bool:
     """Determine if a model is eligible for native :8089 parakeet.cpp streaming.
 
-    Reads installed LocalAI YAML configs when present:
-    - Requires backend `parakeet-cpp` and a valid `.gguf` file on disk.
-    - Excludes diarization-only configs (`diariz` / `diarization_model`).
-    - Admits `eou`, `realtime`, `scene`, `nemotron`, etc.
+    Uses the same `resolve_streaming_model_gguf` resolver as the :8089 bridge
+    daemon when a LocalAI YAML exists, so eligibility never diverges from what
+    `calibrate.py` and `services/streaming_bridge/server.py` can load.
     """
     if not model_id or not str(model_id).strip():
         return False
@@ -60,22 +59,14 @@ def is_native_parakeet_eligible(model_id: Optional[str]) -> bool:
 
     yaml_txt = _find_parakeet_yaml_config(model_id)
     if yaml_txt is not None:
-        yaml_low = yaml_txt.lower()
-        if "parakeet-cpp" not in yaml_low:
+        try:
+            from services.streaming_bridge.model_resolver import resolve_streaming_model_gguf
+
+            resolve_streaming_model_gguf(str(model_id).strip())
+            return True
+        except Exception as exc:
+            logger.debug("Native parakeet YAML resolution failed for %s: %s", model_id, exc)
             return False
-        if "diarization_model" in yaml_low:
-            return False
-        # Verify GGUF exists when YAML is inspected locally
-        for line in yaml_txt.splitlines():
-            s = line.strip()
-            if s.startswith("model:"):
-                rel = s.split(":", 1)[1].strip().strip('"').strip("'")
-                models_dir = Path(str(settings.LOCALAI_MODELS_PATH))
-                gguf_path = Path(rel) if Path(rel).is_absolute() else (models_dir / rel)
-                if not gguf_path.is_file():
-                    return False
-                break
-        return True
 
     return "parakeet-cpp" in low and any(
         k in low for k in ("eou", "realtime", "scene", "nemotron", "ctc", "tdt")

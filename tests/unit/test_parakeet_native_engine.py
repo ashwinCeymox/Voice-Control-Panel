@@ -663,7 +663,7 @@ def test_parakeet_scene_model_eligible_for_native_streaming(tmp_path, monkeypatc
     gguf.parent.mkdir(parents=True, exist_ok=True)
     gguf.write_bytes(b"gguf")
     (models_dir / "parakeet-cpp-realtime-scene.yaml").write_text(
-        "backend: parakeet-cpp\nname: parakeet-cpp-realtime-scene\nparameters:\n  model: parakeet-cpp/realtime-scene.gguf\n"
+        "backend: parakeet-cpp\nname: parakeet-cpp-realtime-scene\n# optional diarization_model note\nparameters:\n  model: parakeet-cpp/realtime-scene.gguf\n"
     )
 
     monkeypatch.setattr(sbc.settings, "LOCALAI_MODELS_PATH", str(models_dir))
