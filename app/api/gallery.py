@@ -1,6 +1,7 @@
 """Model gallery catalog, asynchronous installation jobs, and fit scoring."""
 
 import logging
+import traceback
 import asyncio
 import time
 import uuid
@@ -947,6 +948,29 @@ async def list_gallery_models(
     refresh: bool = Query(False, description="Force re-fetch from LocalAI /models/available"),
     user: str = Depends(require_api_key),
 ):
+    try:
+        return await _list_gallery_models_impl(
+            category=category,
+            fits_only=fits_only,
+            q=q,
+            refresh=refresh,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Error in /v1/gallery/models: %s", e)
+        logger.error(traceback.format_exc())
+        print(f"ERROR in /v1/gallery/models: {e}", flush=True)
+        traceback.print_exc()
+        raise
+
+
+async def _list_gallery_models_impl(
+    category: Optional[str] = None,
+    fits_only: bool = False,
+    q: Optional[str] = None,
+    refresh: bool = False,
+):
     mem = get_mac_memory_info()
     avail_mb = mem["available_mb"]
 
@@ -1158,11 +1182,11 @@ async def list_gallery_models(
                 )
                 if curated and curated.get("provider") == "stream-stt":
                     streaming_meta = resolve_stt_streaming_metadata(
-                        raw_name, is_streaming_stt=True, streaming_backend="sherpa"
+                        raw_name, provider="stream-stt"
                     )
                 elif is_native_parakeet_eligible(raw_name) and native_service_available(raw_name):
                     streaming_meta = resolve_stt_streaming_metadata(
-                        raw_name, is_streaming_stt=True, streaming_backend="parakeet_native"
+                        raw_name, engine="localai", runtime="parakeet.cpp"
                     )
                 else:
                     streaming_meta = {

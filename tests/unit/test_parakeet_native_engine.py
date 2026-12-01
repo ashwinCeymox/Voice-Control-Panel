@@ -743,3 +743,49 @@ def test_models_endpoint_with_real_yaml_files(tmp_path, monkeypatch):
         assert r.status_code == 200
         items = r.json()["data"]
         assert any(m["id"] == "parakeet-cpp-realtime-scene" and m["streaming_backend"] == "parakeet_native" for m in items)
+
+
+def test_gallery_models_endpoint_with_eligible_parakeet(tmp_path, monkeypatch):
+    """GET /v1/gallery/models handles eligible parakeet-cpp-realtime-scene without TypeError."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.api import gallery as gal
+    from app.core.config import settings
+    from services.streaming_bridge import calibrate as cal
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "parakeet-cpp-realtime-scene.yaml").write_text(
+        "backend: parakeet-cpp\nname: parakeet-cpp-realtime-scene\n"
+        "parameters:\n  model: parakeet-cpp/realtime_eou_120m-v1-f16.gguf\n"
+    )
+    gguf_dir = models_dir / "parakeet-cpp"
+    gguf_dir.mkdir()
+    (gguf_dir / "realtime_eou_120m-v1-f16.gguf").write_bytes(b"\x00")
+
+    monkeypatch.setattr(settings, "LOCALAI_MODELS_PATH", str(models_dir))
+    monkeypatch.setattr(settings, "STT_STREAM_NATIVE_ENABLED", True)
+    monkeypatch.setattr(settings, "STREAMING_BRIDGE_INTERNAL_TOKEN", "tok-pod")
+    monkeypatch.setattr(cal, "is_host_calibrated_and_passing", lambda m: (True, "ok", {"admitted_streams": 1}))
+
+    async def fake_installed():
+        return {"stt": [], "llm": [], "tts": []}
+
+    async def fake_available(force_refresh=False, raise_on_error=False):
+        return [{
+            "name": "parakeet-cpp-realtime-scene",
+            "tags": ["asr", "transcript"],
+            "known_usecases": ["transcript"],
+        }]
+
+    monkeypatch.setattr(gal, "get_installed_models_data", fake_installed)
+    monkeypatch.setattr(gal, "fetch_localai_available_models", fake_available)
+
+    with TestClient(app) as client:
+        r = client.get("/v1/gallery/models?category=stt", headers={"Authorization": f"Bearer {settings.ADMIN_API_KEY}"})
+        assert r.status_code == 200
+        models = r.json()["models"]
+        match = [m for m in models if m["id"] == "parakeet-cpp-realtime-scene"]
+        assert len(match) == 1
+        assert match[0]["streaming_backend"] == "parakeet_native"
+        assert "ws_stream_native" in match[0]["transports"]
