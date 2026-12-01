@@ -69,9 +69,14 @@ def resolve_streaming_model_gguf(
 
     yaml_path = (base_dir / f"{name}.yaml").resolve()
     if not yaml_path.is_file():
-        alt_yaml = (base_dir / f"{name}.yml").resolve()
-        if alt_yaml.is_file():
-            yaml_path = alt_yaml
+        for alt_yaml in (
+            (base_dir / f"{name}.yml").resolve(),
+            (base_dir / "configs" / f"{name}.yaml").resolve(),
+            (base_dir / "configs" / f"{name}.yml").resolve(),
+        ):
+            if alt_yaml.is_file():
+                yaml_path = alt_yaml
+                break
 
     if not yaml_path.is_relative_to(base_dir):
         raise ModelResolutionError(

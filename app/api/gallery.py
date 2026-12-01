@@ -1587,6 +1587,7 @@ async def start_install_job(
                         "phi-2-chat": "phi-2-chat",
                     }
                     localai_target = gallery_id_map.get(mid, mid)
+                    install_state = "installed"
                     async with httpx.AsyncClient(timeout=10.0) as client:
                         apply_resp = await client.post(
                             f"{settings.LOCALAI_BASE_URL}/models/apply",
@@ -1597,8 +1598,15 @@ async def start_install_job(
                             apply_data = apply_resp.json()
                             job_uuid = apply_data.get("uuid")
                             if job_uuid:
-                                for _ in range(120):
-                                    await asyncio.sleep(1.0)
+                                max_poll_seconds = 1800  # 30 minutes max for multi-GB downloads
+                                stall_timeout = 120      # fail if no progress for 2 minutes
+                                poll_interval = 2.0
+                                last_progress_t = time.monotonic()
+                                last_pct = -1.0
+                                completed = False
+
+                                for _ in range(int(max_poll_seconds / poll_interval)):
+                                    await asyncio.sleep(poll_interval)
                                     job_resp = await client.get(
                                         f"{settings.LOCALAI_BASE_URL}/models/jobs/{job_uuid}",
                                         headers=_localai_headers(),
@@ -1607,10 +1615,31 @@ async def start_install_job(
                                         r_job = job_resp.json()
                                         if r_job.get("error"):
                                             raise RuntimeError(f"LocalAI install error: {r_job.get('error')}")
-                                        pct = int(r_job.get("progress", 0))
-                                        job["progress_percent"] = max(10, min(85, pct))
-                                        if r_job.get("processed"):
+                                        current_pct = float(r_job.get("progress", r_job.get("percentage", 0)) or 0)
+                                        job["progress_percent"] = max(10, min(85, int(current_pct)))
+                                        if r_job.get("processed") or r_job.get("completed") or r_job.get("done"):
+                                            completed = True
                                             break
+                                        if current_pct > last_pct:
+                                            last_pct = current_pct
+                                            last_progress_t = time.monotonic()
+                                        elif time.monotonic() - last_progress_t > stall_timeout:
+                                            logger.warning(
+                                                "Model install for %s stalled at %.1f%% for %ds",
+                                                mid,
+                                                current_pct,
+                                                stall_timeout,
+                                            )
+                                            raise RuntimeError(
+                                                f"LocalAI install stalled at {current_pct:.0f}% for {stall_timeout}s"
+                                            )
+                                if not completed:
+                                    install_state = "incomplete"
+                                    logger.warning(
+                                        "LocalAI install poll timed out after %ds for %s (marking incomplete)",
+                                        max_poll_seconds,
+                                        mid,
+                                    )
                         else:
                             raise RuntimeError(f"LocalAI returned HTTP {apply_resp.status_code}: {apply_resp.text}")
 
