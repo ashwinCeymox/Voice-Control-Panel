@@ -47,17 +47,15 @@ def is_native_parakeet_eligible(model_id: Optional[str]) -> bool:
     """Determine if a model is eligible for native :8089 parakeet.cpp streaming.
 
     Reads installed LocalAI YAML configs when present:
-    - Requires backend `parakeet-cpp`.
-    - Excludes `realtime-scene` multi-model configs (requires separate scene API)
-      and uninstalled `nemotron` until tested/verified on pod.
-    - Currently eligible: `parakeet-cpp-realtime_eou_120m-v1`.
+    - Requires backend `parakeet-cpp` and a valid `.gguf` file on disk.
+    - Excludes diarization-only configs (`diariz` / `diarization_model`).
+    - Admits `eou`, `realtime`, `scene`, `nemotron`, etc.
     """
     if not model_id or not str(model_id).strip():
         return False
     low = str(model_id).strip().lower()
 
-    # Never admit multi-model scene configs or unverified nemotron until explicitly tested
-    if "scene" in low or "nemotron" in low or "diariz" in low:
+    if "diariz" in low:
         return False
 
     yaml_txt = _find_parakeet_yaml_config(model_id)
@@ -65,9 +63,9 @@ def is_native_parakeet_eligible(model_id: Optional[str]) -> bool:
         yaml_low = yaml_txt.lower()
         if "parakeet-cpp" not in yaml_low:
             return False
-        if "diarization_model" in yaml_low or "sound_model" in yaml_low:
+        if "diarization_model" in yaml_low:
             return False
-        # Verify EOU GGUF exists when YAML is inspected locally
+        # Verify GGUF exists when YAML is inspected locally
         for line in yaml_txt.splitlines():
             s = line.strip()
             if s.startswith("model:"):
@@ -77,9 +75,11 @@ def is_native_parakeet_eligible(model_id: Optional[str]) -> bool:
                 if not gguf_path.is_file():
                     return False
                 break
-        return "eou" in low or "eou" in yaml_low
+        return True
 
-    return "parakeet-cpp" in low and "eou" in low
+    return "parakeet-cpp" in low and any(
+        k in low for k in ("eou", "realtime", "scene", "nemotron", "ctc", "tdt")
+    )
 
 
 def native_service_available(model: Optional[str]) -> bool:

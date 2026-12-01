@@ -651,3 +651,28 @@ async def test_calibration_prints_summary_and_verdict(tmp_path, monkeypatch, cap
     assert "chunk_p95:" in out
     assert res["measurements"]["llm_median_ms"] == 20.0
     assert res["measurements"]["tts_median_ms"] == 15.0
+
+
+def test_parakeet_scene_model_eligible_for_native_streaming(tmp_path, monkeypatch):
+    """parakeet-cpp-realtime-scene is eligible for native :8089 streaming when calibrated."""
+    from app.services import streaming_bridge_client as sbc
+    from services.streaming_bridge import calibrate as cal
+
+    models_dir = tmp_path / "models"
+    gguf = models_dir / "parakeet-cpp" / "realtime-scene.gguf"
+    gguf.parent.mkdir(parents=True, exist_ok=True)
+    gguf.write_bytes(b"gguf")
+    (models_dir / "parakeet-cpp-realtime-scene.yaml").write_text(
+        "backend: parakeet-cpp\nname: parakeet-cpp-realtime-scene\nparameters:\n  model: parakeet-cpp/realtime-scene.gguf\n"
+    )
+
+    monkeypatch.setattr(sbc.settings, "LOCALAI_MODELS_PATH", str(models_dir))
+    monkeypatch.setattr(sbc.settings, "STT_STREAM_NATIVE_ENABLED", True)
+    monkeypatch.setattr(sbc.settings, "STREAMING_BRIDGE_INTERNAL_TOKEN", "tok-test")
+    monkeypatch.setattr(cal, "is_host_calibrated_and_passing", lambda m: (True, "ok", {"admitted_streams": 1}))
+
+    assert sbc.is_native_parakeet_eligible("parakeet-cpp-realtime-scene") is True
+    meta = sbc.resolve_stt_streaming_metadata("parakeet-cpp-realtime-scene")
+    assert meta["streaming_mode"] == "native"
+    assert meta["streaming_backend"] == "parakeet_native"
+    assert "ws_stream_native" in meta["transports"]
