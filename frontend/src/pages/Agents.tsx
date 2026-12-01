@@ -860,13 +860,21 @@ export const AgentsPage: React.FC = () => {
                         const renderSttOption = (m: typeof installedModels.stt[number], forceStreamingMode?: string) => {
                           const uiSpec = resolveSttStreamingUi(m, forceStreamingMode);
                           let reasonText = '';
+                          let optionTitle: string | undefined;
                           if (m.available === false) {
                             reasonText = ` [Unavailable: ${m.unavailable_reason || 'runtime missing'}]`;
+                            optionTitle = m.unavailable_reason || 'Model file not downloaded';
                           } else if (uiSpec.isStreamingDisabled) {
                             reasonText = ' [Disabled: STREAMING_UNAVAILABLE]';
+                            const idLow = m.id.toLowerCase();
+                            optionTitle = idLow.includes('nemo')
+                              ? 'Batch-only engine — not compatible with native streaming bridge'
+                              : idLow.includes('parakeet')
+                              ? 'GPU calibration not passed or model file not downloaded'
+                              : 'Model file not downloaded';
                           }
                           return (
-                            <option key={m.id} value={m.id} disabled={uiSpec.isStreamingDisabled}>
+                            <option key={m.id} value={m.id} disabled={uiSpec.isStreamingDisabled} title={optionTitle}>
                               {uiSpec.labelPrefix}{m.name !== m.id ? `${m.name} (${m.id})` : m.id}{reasonText}
                             </option>
                           );
@@ -875,7 +883,9 @@ export const AgentsPage: React.FC = () => {
                           <>
                             <optgroup label={selectedAgent.stt.kind === 'streaming' ? 'Streaming Models' : 'Batch Models'}>
                               {installedModels.stt
-                                .filter((m) => (selectedAgent.stt.kind === 'streaming' ? m.kind === 'streaming' : m.kind !== 'streaming'))
+                                .filter((m) => (selectedAgent.stt.kind === 'streaming'
+                                  ? m.kind === 'streaming' && resolveSttStreamingUi(m, 'streaming').isNative && m.available !== false
+                                  : m.kind !== 'streaming'))
                                 .map((m) => renderSttOption(m, selectedAgent.stt.kind))}
                             </optgroup>
                             {installedModels.stt.some((m) => (selectedAgent.stt.kind === 'streaming' ? m.kind !== 'streaming' : m.kind === 'streaming')) && (

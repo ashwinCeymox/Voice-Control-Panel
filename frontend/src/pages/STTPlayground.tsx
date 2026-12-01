@@ -27,6 +27,8 @@ interface STTModelItem {
   provider?: string;
   available?: boolean;
   unavailable_reason?: string;
+  installed?: boolean;
+  install_status?: string;
 }
 
 export const STTPlayground: React.FC = () => {
@@ -101,6 +103,8 @@ export const STTPlayground: React.FC = () => {
           provider: m.engine,
           available: m.available !== false,
           unavailable_reason: m.unavailable_reason,
+          installed: m.installed !== false,
+          install_status: m.install_status || 'installed',
         };
       });
       setInstalledModels(sttList);
@@ -142,9 +146,18 @@ export const STTPlayground: React.FC = () => {
     }
   };
 
+  const isEligibleForMode = (m: STTModelItem, targetMode: 'batch' | 'streaming') => {
+    if (m.available === false) return false;
+    if (m.installed === false || (m.install_status && m.install_status !== 'installed')) return false;
+    if (targetMode === 'streaming') {
+      return m.kind === 'streaming' && resolveSttStreamingUi(m, 'streaming').isNative;
+    }
+    return m.kind === 'batch';
+  };
+
   // Sync selectedModel whenever mode or installedModels change
   useEffect(() => {
-    const available = installedModels.filter((m) => m.kind === mode);
+    const available = installedModels.filter((m) => isEligibleForMode(m, mode));
     if (available.length > 0) {
       const exists = available.some((m) => m.id === selectedModel);
       if (!exists) {
@@ -582,7 +595,7 @@ export const STTPlayground: React.FC = () => {
     }
   };
 
-  const currentModels = installedModels.filter((m) => m.kind === mode && m.available !== false);
+  const currentModels = installedModels.filter((m) => isEligibleForMode(m, mode));
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
@@ -685,14 +698,22 @@ export const STTPlayground: React.FC = () => {
               currentModels.map((m) => {
                 const uiSpec = resolveSttStreamingUi(m, mode);
                 let reasonText = '';
+                let optionTitle: string | undefined;
                 if (m.available === false) {
                   reasonText = ` [Unavailable: ${m.unavailable_reason || 'runtime missing'}]`;
+                  optionTitle = m.unavailable_reason || 'Model file not downloaded';
                 } else if (uiSpec.isStreamingDisabled) {
                   reasonText = ' [Disabled: STREAMING_UNAVAILABLE]';
+                  const idLow = m.id.toLowerCase();
+                  optionTitle = idLow.includes('nemo')
+                    ? 'Batch-only engine — not compatible with native streaming bridge'
+                    : idLow.includes('parakeet')
+                    ? 'GPU calibration not passed or model file not downloaded'
+                    : 'Model file not downloaded';
                 }
 
                 return (
-                  <option key={m.id} value={m.id} disabled={uiSpec.isStreamingDisabled}>
+                  <option key={m.id} value={m.id} disabled={uiSpec.isStreamingDisabled} title={optionTitle}>
                     {uiSpec.labelPrefix}{m.name !== m.id ? `${m.name} (${m.id})` : m.id}{reasonText}
                   </option>
                 );

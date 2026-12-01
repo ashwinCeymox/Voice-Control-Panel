@@ -627,7 +627,7 @@ export const ModelsRegistry: React.FC = () => {
                           />
                         </div>
                       </div>
-                    ) : model.installed ? (
+                    ) : model.installed && (!model.install_status || model.install_status === 'installed') ? (
                       <div className="flex items-center justify-between">
                         <span className="flex items-center gap-1.5 text-xs text-emerald-400 font-medium">
                           <CheckCircle className="w-3.5 h-3.5" /> Installed
@@ -643,6 +643,46 @@ export const ModelsRegistry: React.FC = () => {
                           ) : (
                             <Trash2 className="w-3.5 h-3.5" />
                           )}
+                        </button>
+                      </div>
+                    ) : model.install_status === 'installing' ? (
+                      <div className="flex items-center justify-between">
+                        <span className="flex items-center gap-1.5 text-xs text-indigo-400 font-medium">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" /> Downloading...
+                        </span>
+                      </div>
+                    ) : model.install_status === 'incomplete' ? (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="flex items-center gap-1.5 text-xs text-amber-400 font-medium">
+                            <AlertTriangle className="w-3.5 h-3.5" /> Download incomplete
+                          </span>
+                          <button
+                            onClick={() => handleUninstall(model.id)}
+                            disabled={uninstallingId === model.id}
+                            className="p-1.5 text-slate-500 hover:text-rose-400 hover:bg-slate-900 rounded-md transition disabled:opacity-50"
+                            title="Remove incomplete YAML"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        <button
+                          onClick={() => handleInstallClick(model)}
+                          className="w-full flex items-center justify-center gap-2 py-2 px-3 bg-amber-950/60 hover:bg-indigo-600 text-amber-200 hover:text-white rounded-lg text-xs font-medium transition border border-amber-800/50 hover:border-transparent"
+                        >
+                          <Download className="w-3.5 h-3.5" /> Retry Install
+                        </button>
+                      </div>
+                    ) : model.install_status === 'failed' ? (
+                      <div className="space-y-2">
+                        <span className="flex items-center gap-1.5 text-xs text-rose-400 font-medium">
+                          <AlertTriangle className="w-3.5 h-3.5" /> Install failed — Retry
+                        </span>
+                        <button
+                          onClick={() => handleInstallClick(model)}
+                          className="w-full flex items-center justify-center gap-2 py-2 px-3 bg-rose-950/50 hover:bg-indigo-600 text-rose-200 hover:text-white rounded-lg text-xs font-medium transition border border-rose-800/50 hover:border-transparent"
+                        >
+                          <Download className="w-3.5 h-3.5" /> Retry Install
                         </button>
                       </div>
                     ) : (

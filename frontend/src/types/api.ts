@@ -249,6 +249,7 @@ export interface GalleryModel {
   quantization?: string;
   tags?: string[];
   installed?: boolean;
+  install_status?: 'installed' | 'installing' | 'incomplete' | 'failed' | 'not_installed';
   fits_budget: boolean;
   fit_score: number;
 }
@@ -256,7 +257,7 @@ export interface GalleryModel {
 export interface InstallJob {
   job_id: string;
   model_id: string;
-  status: 'queued' | 'downloading' | 'verifying' | 'registering' | 'completed' | 'failed';
+  status: 'queued' | 'downloading' | 'verifying' | 'registering' | 'completed' | 'incomplete' | 'failed';
   progress_percent: number;      // API field name
   downloaded_bytes?: number;
   total_bytes?: number;
