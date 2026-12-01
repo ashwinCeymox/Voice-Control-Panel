@@ -79,8 +79,10 @@ def detect_model_install_status(
                     if raw_model and not raw_model.startswith(("http://", "https://", "huggingface://", "hf://")):
                         looks_like_file = raw_model.endswith((".gguf", ".bin", ".onnx", ".nemo", ".pt", ".safetensors")) or raw_model.startswith(("/", "./"))
                         if looks_like_file:
-                            target = Path(raw_model) if Path(raw_model).is_absolute() else (models_dir / raw_model)
-                            if not target.is_file():
+                            from services.streaming_bridge.model_resolver import _find_gguf_file
+                            base_dir = models_dir.resolve()
+                            resolved = _find_gguf_file(raw_model, base_dir, ypath.parent.resolve())
+                            if not resolved.is_file():
                                 return "incomplete"
                 except Exception:
                     pass

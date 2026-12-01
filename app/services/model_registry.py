@@ -181,7 +181,7 @@ class ModelRegistryService:
         for mid in all_localai:
             lower_mid = mid.lower()
             if lower_mid in ("parakeet-cpp", "llama-cpp", "whisper-cpp", "piper", "vits", "localai") or any(
-                p in lower_mid for p in ("ced-tiny", "diarization", "silero_vad")
+                p in lower_mid for p in ("ced-tiny", "diariz", "silero_vad")
             ):
                 continue
             base_mid = mid.split(":")[0]
@@ -560,7 +560,7 @@ class ModelRegistryService:
         for m in models:
             mid_lower = m.get("id", "").lower()
             if mid_lower in ("parakeet-cpp", "llama-cpp", "whisper-cpp", "piper", "vits", "localai") or any(
-                p in mid_lower for p in ("ced-tiny", "diarization", "silero_vad")
+                p in mid_lower for p in ("ced-tiny", "diariz", "silero_vad")
             ):
                 continue
             # Enforce Kokoro-only policy platform-wide: disable and exclude any non-Kokoro TTS model

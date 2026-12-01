@@ -818,3 +818,38 @@ def test_ghost_install_status_and_models_reload_alias(tmp_path, monkeypatch):
     with TestClient(app) as client:
         r = client.post("/v1/models/reload", headers={"Authorization": f"Bearer {settings.ADMIN_API_KEY}"})
         assert r.status_code == 200
+
+
+def test_resolve_gguf_multi_path_and_diarization_filter(tmp_path, monkeypatch):
+    """resolve_streaming_model_gguf finds GGUF via models/-prefixed or bare paths and rejects diarization."""
+    from services.streaming_bridge.model_resolver import ModelResolutionError, resolve_streaming_model_gguf
+    from app.services.streaming_bridge_client import is_native_parakeet_eligible
+
+    models_dir = tmp_path / "models"
+    gguf_dir = models_dir / "parakeet-cpp"
+    gguf_dir.mkdir(parents=True)
+    eou_gguf = gguf_dir / "realtime_eou_120m-v1-f16.gguf"
+    tdt_gguf = gguf_dir / "tdt-0.6b-v2-f16.gguf"
+    eou_gguf.write_bytes(b"eou")
+    tdt_gguf.write_bytes(b"tdt")
+
+    # Case 1: bare filename in YAML
+    (models_dir / "parakeet-cpp-realtime_eou_120m-v1.yaml").write_text(
+        "backend: parakeet-cpp\nparameters:\n  model: realtime_eou_120m-v1-f16.gguf\n"
+    )
+    # Case 2: models/-prefixed path in YAML
+    (models_dir / "parakeet-cpp-tdt-0.6b-v2.yaml").write_text(
+        "backend: parakeet-cpp\nparameters:\n  model: models/parakeet-cpp/tdt-0.6b-v2-f16.gguf\n"
+    )
+    # Case 3: diarization model rejected
+    (models_dir / "parakeet-cpp-nemotron-3-diarization-speakers.yaml").write_text(
+        "backend: parakeet-cpp\nparameters:\n  model: parakeet-cpp/nemotron-3-diarization-q8_0.gguf\n"
+    )
+    (gguf_dir / "nemotron-3-diarization-q8_0.gguf").write_bytes(b"diar")
+
+    monkeypatch.setenv("LOCALAI_MODELS_PATH", str(models_dir))
+    assert resolve_streaming_model_gguf("parakeet-cpp-realtime_eou_120m-v1", models_dir=models_dir) == str(eou_gguf.resolve())
+    assert resolve_streaming_model_gguf("parakeet-cpp-tdt-0.6b-v2", models_dir=models_dir) == str(tdt_gguf.resolve())
+    assert is_native_parakeet_eligible("parakeet-cpp-nemotron-3-diarization-speakers") is False
+    with pytest.raises(ModelResolutionError):
+        resolve_streaming_model_gguf("parakeet-cpp-nemotron-3-diarization-speakers", models_dir=models_dir)

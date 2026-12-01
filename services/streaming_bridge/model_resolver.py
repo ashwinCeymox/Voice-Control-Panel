@@ -48,6 +48,36 @@ def _parse_yaml_mapping(yaml_text: str) -> Dict[str, Any]:
     return result
 
 
+def _find_gguf_file(model_ref: str, base_dir: Path, yaml_dir: Path) -> Path:
+    """Resolve a GGUF/weight file reference across CWD, models/, YAML dir, and subdirs."""
+    target = Path(model_ref)
+    candidates: list[Path] = []
+    if target.is_absolute():
+        candidates.append(target)
+    else:
+        candidates.extend([
+            target,
+            base_dir / target,
+            yaml_dir / target,
+            base_dir / target.name,
+            base_dir / "parakeet-cpp" / target.name,
+        ])
+
+    for cand in candidates:
+        resolved = cand.resolve()
+        if resolved.is_relative_to(base_dir) and resolved.is_file():
+            return resolved
+
+    # Catch-all recursive search inside base_dir by filename (e.g. weights/stt/parakeet/)
+    for hit in sorted(base_dir.rglob(target.name)):
+        resolved = hit.resolve()
+        if resolved.is_relative_to(base_dir) and resolved.is_file():
+            return resolved
+
+    # Return primary candidate for clear error reporting / traversal check
+    return target.resolve() if target.is_absolute() else (base_dir / target).resolve()
+
+
 def resolve_streaming_model_gguf(
     model_name: str,
     *,
@@ -63,6 +93,8 @@ def resolve_streaming_model_gguf(
     name = (model_name or "").strip()
     if not name or "/" in name or "\\" in name or ".." in name:
         raise ModelResolutionError(f"Invalid streaming model name: {model_name!r}")
+    if "diariz" in name.lower():
+        raise ModelResolutionError(f"Model '{name}' is a diarization model, not an ASR model")
 
     raw_dir = models_dir or getattr(settings, "LOCALAI_MODELS_PATH", None) or os.environ.get("LOCALAI_MODELS_PATH") or "models"
     base_dir = Path(str(raw_dir)).resolve()
@@ -106,8 +138,7 @@ def resolve_streaming_model_gguf(
             f"Model '{name}' YAML ({yaml_path}) does not specify parameters.model or model"
         )
 
-    target = Path(raw_model_val)
-    resolved_gguf = target.resolve() if target.is_absolute() else (base_dir / target).resolve()
+    resolved_gguf = _find_gguf_file(raw_model_val, base_dir, yaml_path.parent)
 
     if not resolved_gguf.is_relative_to(base_dir):
         raise ModelResolutionError(
