@@ -49,28 +49,28 @@ def is_native_parakeet_eligible(model_id: Optional[str]) -> bool:
     Uses the same `resolve_streaming_model_gguf` resolver as the :8089 bridge
     daemon when a LocalAI YAML exists, so eligibility never diverges from what
     `calibrate.py` and `services/streaming_bridge/server.py` can load.
+    Never raises; returns False on any error.
     """
-    if not model_id or not str(model_id).strip():
-        return False
-    low = str(model_id).strip().lower()
+    try:
+        if not model_id or not str(model_id).strip():
+            return False
+        low = str(model_id).strip().lower()
 
-    if "diariz" in low:
-        return False
-
-    yaml_txt = _find_parakeet_yaml_config(model_id)
-    if yaml_txt is not None:
-        try:
-            from services.streaming_bridge.model_resolver import resolve_streaming_model_gguf
-
-            resolve_streaming_model_gguf(str(model_id).strip())
-            return True
-        except Exception as exc:
-            logger.debug("Native parakeet YAML resolution failed for %s: %s", model_id, exc)
+        if "diariz" in low:
             return False
 
-    return "parakeet-cpp" in low and any(
-        k in low for k in ("eou", "realtime", "scene", "nemotron", "ctc", "tdt")
-    )
+        yaml_txt = _find_parakeet_yaml_config(model_id)
+        if yaml_txt is not None:
+            from services.streaming_bridge.model_resolver import resolve_streaming_model_gguf
+
+            return resolve_streaming_model_gguf(str(model_id).strip()) is not None
+
+        return "parakeet-cpp" in low and any(
+            k in low for k in ("eou", "realtime", "scene", "nemotron", "ctc", "tdt")
+        )
+    except Exception as exc:
+        logger.debug("Native parakeet eligibility check failed for %s: %s", model_id, exc)
+        return False
 
 
 def native_service_available(model: Optional[str]) -> bool:

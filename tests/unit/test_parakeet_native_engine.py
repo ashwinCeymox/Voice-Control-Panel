@@ -676,3 +676,10 @@ def test_parakeet_scene_model_eligible_for_native_streaming(tmp_path, monkeypatc
     assert meta["streaming_mode"] == "native"
     assert meta["streaming_backend"] == "parakeet_native"
     assert "ws_stream_native" in meta["transports"]
+
+    # Never raises even on invalid/unexpected inputs or resolver failures
+    assert sbc.is_native_parakeet_eligible(None) is False
+    assert sbc.is_native_parakeet_eligible("") is False
+    assert sbc.is_native_parakeet_eligible("nonexistent-model") is False
+    monkeypatch.setattr(sbc, "_find_parakeet_yaml_config", lambda m: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert sbc.is_native_parakeet_eligible("parakeet-cpp-realtime-scene") is False
