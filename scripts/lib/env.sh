@@ -216,3 +216,115 @@ with open(path, 'w') as f:
 
     chmod 600 "${ENV_FILE}"
 }
+
+# Sync any missing keys from .env.template into existing .env without overwriting user values
+sync_env_from_template() {
+    local template="${ROOT_DIR}/.env.template"
+    local env_file="${ENV_FILE:-${ROOT_DIR}/.env}"
+
+    if [ ! -f "${template}" ] || [ ! -f "${env_file}" ]; then
+        return 0
+    fi
+
+    local added=0
+    local line key
+    while IFS= read -r line || [ -n "${line}" ]; do
+        [[ "${line}" =~ ^[[:space:]]*# ]] && continue
+        [[ -z "${line// }" ]] && continue
+        [[ "${line}" != *"="* ]] && continue
+
+        key="${line%%=*}"
+        key="${key#"${key%%[![:space:]]*}"}"
+        key="${key%"${key##*[![:space:]]}"}"
+        [[ -z "${key}" ]] && continue
+        # Never write ADMIN_INITIAL_PASSWORD into .env (stored in SQLite only)
+        [[ "${key}" = "ADMIN_INITIAL_PASSWORD" ]] && continue
+
+        if ! grep -q -E "^[[:space:]]*${key}=" "${env_file}" 2>/dev/null; then
+            echo "${line}" >> "${env_file}"
+            log_info "Added missing .env key: ${key}"
+            added=$((added + 1))
+        fi
+    done < "${template}"
+
+    if [ "${added}" -gt 0 ]; then
+        chmod 600 "${env_file}"
+        log_info "Synced ${added} new key(s) from template to .env"
+    fi
+}
+
+# One-time migration: rewrite stale Docker Compose hostnames to 127.0.0.1 for bare-metal
+migrate_env_hostnames() {
+    local env_file="${ENV_FILE:-${ROOT_DIR}/.env}"
+    [ ! -f "${env_file}" ] && return 0
+
+    local changed
+    changed="$(python3 -c "
+import sys
+path = sys.argv[1]
+hosts = ('localai', 'kokoro-tts', 'tts', 'sherpa', 'bridge')
+with open(path, 'r') as f:
+    lines = f.readlines()
+new_lines = []
+count = 0
+for line in lines:
+    orig = line
+    stripped = line.lstrip()
+    if not stripped.startswith('#'):
+        for h in hosts:
+            for scheme in ('http://', 'ws://'):
+                old = f'{scheme}{h}:'
+                if old in line:
+                    line = line.replace(old, f'{scheme}127.0.0.1:')
+    if line != orig:
+        count += 1
+    new_lines.append(line)
+if count:
+    with open(path, 'w') as f:
+        f.writelines(new_lines)
+print(count)
+" "${env_file}" 2>/dev/null || echo "0")"
+
+    if [ "${changed}" -gt 0 ] 2>/dev/null; then
+        chmod 600 "${env_file}"
+        log_info "Migrated ${changed} Docker hostname line(s) to 127.0.0.1 in .env"
+    fi
+}
+
+# Auto-generate bridge token if empty and auto-enable native streaming when parakeet backend exists
+auto_configure_streaming() {
+    local env_file="${ENV_FILE:-${ROOT_DIR}/.env}"
+    [ ! -f "${env_file}" ] && return 0
+
+    local token
+    token="$(get_env_val "STREAMING_BRIDGE_INTERNAL_TOKEN" "")"
+    if [ -z "${token}" ]; then
+        local new_token
+        new_token="$(generate_secret 64)"
+        set_env_val "STREAMING_BRIDGE_INTERNAL_TOKEN" "${new_token}"
+        export STREAMING_BRIDGE_INTERNAL_TOKEN="${new_token}"
+        log_info "Generated STREAMING_BRIDGE_INTERNAL_TOKEN in .env"
+    else
+        export STREAMING_BRIDGE_INTERNAL_TOKEN="${token}"
+    fi
+
+    local backend_path=""
+    if command -v detect_parakeet_backend >/dev/null 2>&1; then
+        backend_path="$(detect_parakeet_backend 2>/dev/null || true)"
+    fi
+    if [ -n "${backend_path}" ]; then
+        local cur_native cur_bridge
+        cur_native="$(get_env_val "STT_STREAM_NATIVE_ENABLED" "false")"
+        cur_bridge="$(get_env_val "STREAMING_BRIDGE_ENABLED" "false")"
+        if [ "${cur_native}" != "true" ]; then
+            set_env_val "STT_STREAM_NATIVE_ENABLED" "true"
+        fi
+        if [ "${cur_bridge}" != "true" ]; then
+            set_env_val "STREAMING_BRIDGE_ENABLED" "true"
+        fi
+        STT_STREAM_NATIVE_ENABLED="true"
+        STREAMING_BRIDGE_ENABLED="true"
+        export STT_STREAM_NATIVE_ENABLED STREAMING_BRIDGE_ENABLED
+        log_info "Enabled native streaming (backend found at: ${backend_path})"
+    fi
+}

@@ -148,6 +148,9 @@ case "${COMMAND}" in
             install_localai_engine
             ensure_cpu_parakeet_backend "${LOCALAI_EXEC:-}"
         fi
+        sync_env_from_template
+        migrate_env_hostnames
+        auto_configure_streaming
         configure_parakeet_lib_path
         resolve_all_ports
 
@@ -173,6 +176,9 @@ case "${COMMAND}" in
         if [ "${SKIP_INSTALL}" != "true" ]; then
             run_installer
         fi
+        sync_env_from_template
+        migrate_env_hostnames
+        auto_configure_streaming
         configure_parakeet_lib_path
         resolve_all_ports
 
