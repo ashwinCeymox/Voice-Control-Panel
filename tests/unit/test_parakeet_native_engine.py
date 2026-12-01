@@ -789,3 +789,32 @@ def test_gallery_models_endpoint_with_eligible_parakeet(tmp_path, monkeypatch):
         assert len(match) == 1
         assert match[0]["streaming_backend"] == "parakeet_native"
         assert "ws_stream_native" in match[0]["transports"]
+
+
+def test_ghost_install_status_and_models_reload_alias(tmp_path, monkeypatch):
+    """Ghost entries (YAML without weight file) report install_status='incomplete' and /v1/models/reload works."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.api import gallery as gal
+    from app.core.config import settings
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "parakeet-cpp-realtime_eou_120m-v1.yaml").write_text(
+        "backend: parakeet-cpp\nparameters:\n  model: parakeet-cpp/missing.gguf\n"
+    )
+    (models_dir / "parakeet-cpp-realtime-scene.yaml").write_text(
+        "backend: parakeet-cpp\nparameters:\n  model: parakeet-cpp/present.gguf\n"
+    )
+    gguf_dir = models_dir / "parakeet-cpp"
+    gguf_dir.mkdir()
+    (gguf_dir / "present.gguf").write_bytes(b"\x00")
+
+    monkeypatch.setattr(settings, "LOCALAI_MODELS_PATH", str(models_dir))
+
+    assert gal.detect_model_install_status("parakeet-cpp-realtime_eou_120m-v1", installed_flag=True) == "incomplete"
+    assert gal.detect_model_install_status("parakeet-cpp-realtime-scene", installed_flag=True) == "installed"
+
+    with TestClient(app) as client:
+        r = client.post("/v1/models/reload", headers={"Authorization": f"Bearer {settings.ADMIN_API_KEY}"})
+        assert r.status_code == 200

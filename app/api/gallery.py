@@ -27,6 +27,68 @@ gallery_router = router
 _INSTALL_JOBS: Dict[str, Dict[str, Any]] = {}
 
 
+def detect_model_install_status(
+    model_id: str,
+    *,
+    installed_flag: bool = True,
+    manifest_status: Optional[str] = None,
+) -> str:
+    """Resolve install state ('installed' | 'installing' | 'incomplete' | 'failed' | 'not_installed')."""
+    low_id = (model_id or "").strip().lower()
+
+    # 1. Active or failed in-memory install job takes precedence
+    latest_job: Optional[Dict[str, Any]] = None
+    for j in _INSTALL_JOBS.values():
+        if (j.get("model_id") or "").strip().lower() == low_id:
+            if latest_job is None or float(j.get("created_at", 0)) >= float(latest_job.get("created_at", 0)):
+                latest_job = j
+    if latest_job:
+        st = latest_job.get("status")
+        if st in ("queued", "downloading", "verifying", "registering"):
+            return "installing"
+        if st in ("incomplete", "failed") and not installed_flag:
+            return str(st)
+
+    # 2. Explicit manifest status if non-installed
+    if manifest_status in ("installing", "incomplete", "failed"):
+        return manifest_status
+
+    if not installed_flag:
+        return "not_installed"
+
+    # 3. Ghost-entry check: YAML exists but referenced local weight file is missing
+    models_dir = Path(str(getattr(settings, "LOCALAI_MODELS_PATH", None) or "models"))
+    if models_dir.is_dir():
+        yaml_candidates = [
+            models_dir / f"{model_id}.yaml",
+            models_dir / f"{model_id}.yml",
+            models_dir / "configs" / f"{model_id}.yaml",
+            models_dir / "configs" / f"{model_id}.yml",
+        ]
+        for ypath in yaml_candidates:
+            if ypath.is_file():
+                try:
+                    from services.streaming_bridge.model_resolver import _parse_yaml_mapping
+                    parsed = _parse_yaml_mapping(ypath.read_text(encoding="utf-8", errors="replace"))
+                    params = parsed.get("parameters")
+                    raw_model = (
+                        str(params.get("model", "")).strip()
+                        if isinstance(params, dict) and params.get("model")
+                        else str(parsed.get("model", "")).strip()
+                    )
+                    if raw_model and not raw_model.startswith(("http://", "https://", "huggingface://", "hf://")):
+                        looks_like_file = raw_model.endswith((".gguf", ".bin", ".onnx", ".nemo", ".pt", ".safetensors")) or raw_model.startswith(("/", "./"))
+                        if looks_like_file:
+                            target = Path(raw_model) if Path(raw_model).is_absolute() else (models_dir / raw_model)
+                            if not target.is_file():
+                                return "incomplete"
+                except Exception:
+                    pass
+                break
+
+    return "installed"
+
+
 def _localai_headers() -> Dict[str, str]:
     if getattr(settings, "LOCALAI_API_KEY", None):
         return {"Authorization": f"Bearer {settings.LOCALAI_API_KEY}"}
@@ -978,6 +1040,12 @@ async def _list_gallery_models_impl(
     installed_ids = {
         m["id"] for cat_models in installed_data.values() for m in cat_models
     }
+    manifest_status_map = {
+        m["id"].lower(): m.get("install_status")
+        for cat_models in installed_data.values()
+        for m in cat_models
+        if m.get("id")
+    }
 
     curated_map = {c["id"]: c for c in GALLERY_CATALOG}
     localai_models = await fetch_localai_available_models(
@@ -1122,13 +1190,19 @@ async def _list_gallery_models_impl(
                 )
             )
         )
-        is_inst = (
+        is_inst_raw = (
             raw_name in installed_ids
             or raw_name.lower() in installed_ids
             or (":" not in raw_name and f"{raw_name}:latest" in installed_ids)
             or (raw_name.endswith(":latest") and base_name in installed_ids)
             or bool(lm.get("installed"))
         )
+        install_status = detect_model_install_status(
+            raw_name,
+            installed_flag=is_inst_raw,
+            manifest_status=manifest_status_map.get(raw_name.lower()),
+        )
+        is_inst = install_status == "installed"
 
         desc = lm.get("description") or (
             curated.get("description")
@@ -1215,6 +1289,7 @@ async def _list_gallery_models_impl(
                 "fit_score": fit_score,
                 "fits_budget": fit_score >= 60,
                 "installed": is_inst,
+                "install_status": install_status,
             }
         )
 
@@ -1682,14 +1757,21 @@ async def start_install_job(
                 await db.commit()
 
             from app.services.model_manifest import model_manifest
-            await model_manifest.record_install(mid, m_name, cat, prov, sz, kind=m_kind)
+            final_state = locals().get("install_state", "installed")
+            await model_manifest.record_install(
+                mid, m_name, cat, prov, sz, kind=m_kind, install_status=final_state
+            )
 
             from app.services.model_registry import model_registry
             model_registry.invalidate_cache()
 
-            job["status"] = "completed"
-            job["progress_percent"] = 100
-            job["eta_seconds"] = 0
+            if final_state == "incomplete":
+                job["status"] = "incomplete"
+                job["progress_percent"] = max(job.get("progress_percent", 10), 85)
+            else:
+                job["status"] = "completed"
+                job["progress_percent"] = 100
+                job["eta_seconds"] = 0
 
         except Exception as exc:
             logger.exception("Model install failed for %s: %s", mid, exc)

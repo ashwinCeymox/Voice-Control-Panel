@@ -36,6 +36,7 @@ class ModelInfo(BaseModel):
     available: Optional[bool] = True
     unavailable_reason: Optional[str] = None
     installed: Optional[bool] = True
+    install_status: Optional[str] = "installed"
     size_mb: Optional[int] = 0
     streaming_mode: Optional[str] = "none"
     streaming_backend: Optional[str] = None

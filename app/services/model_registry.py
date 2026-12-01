@@ -295,6 +295,13 @@ class ModelRegistryService:
                 streaming_mode = "none"
                 streaming_backend = None
 
+            from app.api.gallery import detect_model_install_status
+            install_status = detect_model_install_status(mid, installed_flag=True)
+            if install_status in ("incomplete", "failed", "installing"):
+                is_available = False
+                if not unavailable_reason:
+                    unavailable_reason = "Model file not downloaded"
+
             models.append(
                 {
                     "id": mid,
@@ -308,7 +315,8 @@ class ModelRegistryService:
                     "languages": ["en"],
                     "size_mb": 500,
                     "license": "Open",
-                    "installed": True,
+                    "installed": install_status == "installed",
+                    "install_status": install_status,
                     "available": is_available,
                     "unavailable_reason": unavailable_reason,
                     "loaded": is_loaded,

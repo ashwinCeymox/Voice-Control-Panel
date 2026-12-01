@@ -55,6 +55,7 @@ async def list_models(
                 available=m.get("available", True),
                 unavailable_reason=m.get("unavailable_reason"),
                 installed=m.get("installed", True),
+                install_status=m.get("install_status", "installed"),
                 size_mb=m.get("size_mb", 0),
                 streaming_mode=m.get("streaming_mode", "none"),
                 streaming_backend=m.get("streaming_backend"),
@@ -115,6 +116,7 @@ async def override_model_classification(
 
 
 @router.post("/admin/models/rescan")
+@router.post("/models/reload")
 async def rescan_models(
     admin: ApiKeyRecord = Depends(require_admin_key),
 ):

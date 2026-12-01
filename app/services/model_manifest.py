@@ -169,6 +169,7 @@ class ModelManifest:
         provider: str,
         size_mb: int,
         kind: Optional[str] = None,
+        install_status: str = "installed",
     ) -> Dict[str, List[Dict[str, Any]]]:
         """Update manifest with newly installed model and persist to JSON."""
         async with self._lock:
@@ -198,6 +199,7 @@ class ModelManifest:
                 "category": cat_key,
                 "provider": provider,
                 "size_mb": size_mb,
+                "install_status": install_status,
             }
             if cat_key == "stt":
                 lower_m_id = model_id.lower()
