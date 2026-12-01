@@ -225,12 +225,111 @@ def is_host_calibrated_and_passing(model: str) -> Tuple[bool, str, dict]:
         return False, f"Failed reading calibration file: {e}", {}
 
 
+_STT_KEYWORDS = ("parakeet", "whisper", "stt", "speech")
+_NON_LLM_KEYWORDS = ("parakeet", "whisper", "stt", "speech", "tts", "kokoro")
+
+
+def get_llm_model(base_url: str, cli_override: Optional[str] = None) -> str:
+    """Resolve the LLM model name dynamically (CLI > env > LocalAI /v1/models)."""
+    if cli_override and cli_override.strip():
+        return cli_override.strip()
+
+    env_model = os.environ.get("LOCALAI_LLM_MODEL", "").strip()
+    if env_model:
+        return env_model
+
+    try:
+        resp = httpx.get(f"{base_url.rstrip('/')}/v1/models", timeout=5.0)
+        if resp.status_code == 200:
+            models = resp.json().get("data", [])
+            llm_models = [
+                m["id"]
+                for m in models
+                if isinstance(m, dict)
+                and m.get("id")
+                and not any(kw in m["id"].lower() for kw in _NON_LLM_KEYWORDS)
+            ]
+            if llm_models:
+                return llm_models[0]
+    except Exception as exc:
+        logger.debug("Failed querying LocalAI /v1/models for LLM: %s", exc)
+
+    raise RuntimeError(
+        "No LLM model found. Set LOCALAI_LLM_MODEL in .env or pass --llm-model"
+    )
+
+
+def get_stt_model(base_url: str, cli_override: Optional[str] = None) -> str:
+    """Resolve the STT model name dynamically (CLI > env > LocalAI /v1/models)."""
+    if cli_override and cli_override.strip():
+        return cli_override.strip()
+
+    env_model = os.environ.get("LOCALAI_STT_MODEL", "").strip()
+    if env_model:
+        return env_model
+
+    try:
+        resp = httpx.get(f"{base_url.rstrip('/')}/v1/models", timeout=5.0)
+        if resp.status_code == 200:
+            models = resp.json().get("data", [])
+            stt_models = [
+                m["id"]
+                for m in models
+                if isinstance(m, dict)
+                and m.get("id")
+                and any(kw in m["id"].lower() for kw in _STT_KEYWORDS)
+            ]
+            # Prefer parakeet streaming models if present
+            parakeet_models = [m for m in stt_models if "parakeet" in m.lower()]
+            if parakeet_models:
+                return parakeet_models[0]
+            if stt_models:
+                return stt_models[0]
+    except Exception as exc:
+        logger.debug("Failed querying LocalAI /v1/models for STT: %s", exc)
+
+    raise RuntimeError("No STT model found. Install one or pass --model")
+
+
+def get_tts_voice(tts_url: str, cli_override: Optional[str] = None) -> str:
+    """Resolve the TTS voice dynamically (CLI > env > local-tts /v1/voices or /v1/models)."""
+    if cli_override and cli_override.strip():
+        return cli_override.strip()
+
+    for env_key in ("LOCALTTS_VOICE", "LOCAL_TTS_VOICE_ID"):
+        env_voice = os.environ.get(env_key, "").strip()
+        if env_voice:
+            return env_voice
+
+    if tts_url:
+        for path in ("/v1/voices", "/v1/models"):
+            try:
+                resp = httpx.get(f"{tts_url.rstrip('/')}{path}", timeout=5.0)
+                if resp.status_code != 200:
+                    continue
+                payload = resp.json()
+                items = payload.get("voices") or payload.get("data") if isinstance(payload, dict) else payload
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, str) and item.strip():
+                            return item.strip()
+                        if isinstance(item, dict):
+                            vid = item.get("voice_id") or item.get("id")
+                            if vid and str(vid).strip() and str(vid).strip().lower() != "kokoro":
+                                return str(vid).strip()
+            except Exception as exc:
+                logger.debug("Failed querying local-tts %s: %s", path, exc)
+
+    return settings.LOCAL_TTS_VOICE_ID
+
+
 async def run_voice_turn(
     client: httpx.AsyncClient,
     base_url: str,
     tts_url: str,
     headers: dict,
-    llm_model: str = "llama-3.2-1b-instruct:q4_k_m",
+    llm_model: str,
+    tts_voice: str = "af_heart",
 ) -> Tuple[float, float, float]:
     """Run sequential voice turn (LLM completion then TTS audio synthesis)."""
     t0 = time.perf_counter()
@@ -253,8 +352,8 @@ async def run_voice_turn(
     dur_tts = 0.0
     if tts_url:
         t_tts0 = time.perf_counter()
-        tts_payload = {"text": "The capital of France is Paris, a major European city.", "model_id": "kokoro"}
-        tts_resp = await client.post(f"{tts_url.rstrip('/')}/v1/text-to-speech/af_bella/stream", json=tts_payload, headers=headers)
+        tts_payload = {"text": "The capital of France is Paris, a major European city.", "model_id": settings.LOCAL_TTS_MODEL}
+        tts_resp = await client.post(f"{tts_url.rstrip('/')}/v1/text-to-speech/{tts_voice}/stream", json=tts_payload, headers=headers)
         if tts_resp.status_code != 200:
             raise RuntimeError(f"TTS returned HTTP {tts_resp.status_code}")
         dur_tts = (time.perf_counter() - t_tts0) * 1000.0
@@ -285,10 +384,10 @@ def _load_stream_only_chunks(wav_path: Optional[str]) -> Tuple[List[bytes], str]
 
 
 async def run_calibration(
-    model: str,
+    model: Optional[str] = None,
     model_path: Optional[str] = None,
-    base_url: str = "http://127.0.0.1:8080",
-    tts_url: str = "http://127.0.0.1:8880",
+    base_url: str = settings.LOCALAI_BASE_URL,
+    tts_url: str = settings.LOCAL_TTS_HTTP_BASE_URL,
     api_key: str = "",
     turns: int = 20,
     min_chunks: int = 50,
@@ -296,10 +395,16 @@ async def run_calibration(
     engine_threads: Optional[int] = None,
     omp_threads: Optional[int] = None,
     wav_path: Optional[str] = None,
+    llm_model: Optional[str] = None,
+    tts_voice: Optional[str] = None,
 ) -> dict:
     """Execute offline calibration (unpaused, paused, or stream-only) against ParakeetNativeEngine and save JSON."""
     if mode not in ("unpaused", "paused", "stream-only"):
         raise ValueError(f"Unsupported calibration mode: {mode!r}")
+
+    eff_stt_model = get_stt_model(base_url, cli_override=model)
+    eff_llm_model = get_llm_model(base_url, cli_override=llm_model) if mode != "stream-only" else (llm_model or "")
+    eff_tts_voice = get_tts_voice(tts_url, cli_override=tts_voice) if mode != "stream-only" else (tts_voice or "")
 
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     host_info = get_host_fingerprint()
@@ -308,7 +413,13 @@ async def run_calibration(
     raw_omp_threads = str(omp_threads) if omp_threads is not None else settings.STREAMING_NATIVE_OMP_NUM_THREADS
     eff_omp_threads: Optional[str] = raw_omp_threads.strip() if raw_omp_threads and raw_omp_threads.strip() else None
 
-    logger.info("STARTING NATIVE STREAMING CALIBRATION (%s) FOR MODEL: %s", mode.upper(), model)
+    logger.info(
+        "STARTING NATIVE STREAMING CALIBRATION (%s) FOR MODEL: %s (llm=%s, tts_voice=%s)",
+        mode.upper(),
+        eff_stt_model,
+        eff_llm_model or "<n/a>",
+        eff_tts_voice or "<n/a>",
+    )
     logger.info(
         "Host: %s | is_cpu_bound=%s | engine_threads=%s | omp_num_threads=%s | service_threads=%s",
         host_info,
@@ -318,7 +429,7 @@ async def run_calibration(
         service_threads,
     )
 
-    resolved_model_path = model_path or resolve_streaming_model_gguf(model)
+    resolved_model_path = model_path or resolve_streaming_model_gguf(eff_stt_model)
     lib_path = resolve_parakeet_library()
 
     if mode == "stream-only":
@@ -356,7 +467,7 @@ async def run_calibration(
                 return
             chunk_times_ms.append((time.perf_counter() - t_f0) * 1000.0)
 
-        scheduler.register_stream(sid, model, "en", pause_enabled=False, on_chunk=on_chunk_stream_only)
+        scheduler.register_stream(sid, eff_stt_model, "en", pause_enabled=False, on_chunk=on_chunk_stream_only)
         try:
             for c in chunks:
                 if bg_error is not None:
@@ -387,7 +498,7 @@ async def run_calibration(
         }
         if bg_error is not None:
             result_data = {
-                "model": model,
+                "model": eff_stt_model,
                 "calibration_mode": mode,
                 "calibrated_at": time.time(),
                 "host": host_info,
@@ -408,7 +519,7 @@ async def run_calibration(
                 else f"Stream-only failed (chunk_p95={chunk_p95:.2f}ms<160ms, overflow={overflow_count})"
             )
             result_data = {
-                "model": model,
+                "model": eff_stt_model,
                 "calibration_mode": mode,
                 "calibrated_at": time.time(),
                 "host": host_info,
@@ -421,7 +532,7 @@ async def run_calibration(
             }
 
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = get_calibration_file_path(model)
+        out_path = get_calibration_file_path(eff_stt_model)
         with open(out_path, "w") as f:
             json.dump(result_data, f, indent=2)
         return result_data
@@ -439,7 +550,9 @@ async def run_calibration(
     async with httpx.AsyncClient(timeout=30.0) as client:
         for i in range(turns):
             try:
-                _, _, tot = await run_voice_turn(client, base_url, tts_url, headers)
+                _, _, tot = await run_voice_turn(
+                    client, base_url, tts_url, headers, llm_model=eff_llm_model, tts_voice=eff_tts_voice
+                )
                 baseline_times.append(tot)
             except Exception as e:
                 logger.warning("Baseline turn %d error: %s", i + 1, e)
@@ -485,7 +598,7 @@ async def run_calibration(
                 })
                 catchup_lags_ms.append((t_done - t_cap) * 1000.0)
 
-            scheduler.register_stream(sid, model, "en", pause_enabled=True, on_chunk=on_chunk_paused)
+            scheduler.register_stream(sid, eff_stt_model, "en", pause_enabled=True, on_chunk=on_chunk_paused)
 
             async def bg_feeder() -> None:
                 nonlocal overflow_count
@@ -507,7 +620,9 @@ async def run_calibration(
                     t_p0 = time.perf_counter()
                     await scheduler.set_voice_busy(True)
                     try:
-                        _, _, tot = await run_voice_turn(client, base_url, tts_url, headers)
+                        _, _, tot = await run_voice_turn(
+                    client, base_url, tts_url, headers, llm_model=eff_llm_model, tts_voice=eff_tts_voice
+                )
                         stream_times.append(tot)
                     except Exception as e:
                         logger.warning("Paused 1-stream turn %d error: %s", i + 1, e)
@@ -562,7 +677,9 @@ async def run_calibration(
                         break
                     voice_turn_active = True
                     try:
-                        _, _, tot = await run_voice_turn(client, base_url, tts_url, headers)
+                        _, _, tot = await run_voice_turn(
+                    client, base_url, tts_url, headers, llm_model=eff_llm_model, tts_voice=eff_tts_voice
+                )
                         stream_times.append(tot)
                     except Exception as e:
                         logger.warning("1-stream turn %d error: %s", i + 1, e)
@@ -639,7 +756,7 @@ async def run_calibration(
 
     if bg_error is not None:
         result_data = {
-            "model": model,
+            "model": eff_stt_model,
             "calibration_mode": mode,
             "calibrated_at": time.time(),
             "host": host_info,
@@ -675,7 +792,7 @@ async def run_calibration(
                 chunk_p95_ms=chunk_p95,
             )
         result_data = {
-            "model": model,
+            "model": eff_stt_model,
             "calibration_mode": mode,
             "calibrated_at": time.time(),
             "host": host_info,
@@ -688,7 +805,7 @@ async def run_calibration(
         }
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = get_calibration_file_path(model)
+    out_path = get_calibration_file_path(eff_stt_model)
     with open(out_path, "w") as f:
         json.dump(result_data, f, indent=2)
     return result_data
@@ -696,10 +813,12 @@ async def run_calibration(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Native Streaming STT Host Calibration")
-    parser.add_argument("--model", default=os.environ.get("LOCALAI_STT_MODEL", "parakeet-cpp-realtime_eou_120m-v1"))
+    parser.add_argument("--model", default=None, help="STT model (auto-detected from env/LocalAI if unset)")
+    parser.add_argument("--llm-model", default=None, help="LLM model (auto-detected from env/LocalAI if unset)")
+    parser.add_argument("--tts-voice", default=None, help="TTS voice (auto-detected from env/local-tts if unset)")
     parser.add_argument("--model-path", default="")
-    parser.add_argument("--base-url", default=os.environ.get("LOCALAI_BASE_URL", "http://127.0.0.1:8080"))
-    parser.add_argument("--tts-url", default=os.environ.get("TTS_URL", "http://127.0.0.1:8880"))
+    parser.add_argument("--base-url", default=settings.LOCALAI_BASE_URL)
+    parser.add_argument("--tts-url", default=os.environ.get("TTS_URL", settings.LOCAL_TTS_HTTP_BASE_URL))
     parser.add_argument("--api-key", default=os.environ.get("LOCALAI_API_KEY", ""))
     parser.add_argument("--mode", choices=["unpaused", "paused", "stream-only"], default="unpaused")
     parser.add_argument("--engine-threads", type=int, default=None)
@@ -708,15 +827,17 @@ def main() -> None:
     args = parser.parse_args()
     asyncio.run(
         run_calibration(
-            args.model,
-            args.model_path or None,
-            args.base_url,
-            args.tts_url,
-            args.api_key,
+            model=args.model,
+            model_path=args.model_path or None,
+            base_url=args.base_url,
+            tts_url=args.tts_url,
+            api_key=args.api_key,
             mode=args.mode,
             engine_threads=args.engine_threads,
             omp_threads=args.omp_threads,
             wav_path=args.wav_path,
+            llm_model=args.llm_model,
+            tts_voice=args.tts_voice,
         )
     )
 

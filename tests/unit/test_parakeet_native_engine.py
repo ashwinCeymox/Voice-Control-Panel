@@ -219,13 +219,14 @@ async def test_calibration_records_at_least_50_chunks_and_sample_count(tmp_path,
     import services.streaming_bridge.calibrate as cal
     from services.streaming_bridge.engines.fake_engine import FakeStreamingEngine
 
-    async def fake_turn(client, base_url, tts_url, headers):
+    async def fake_turn(client, base_url, tts_url, headers, **kwargs):
         return (50.0, 50.0, 100.0)
 
     class FastFakeEngine(FakeStreamingEngine):
         def __init__(self, *args, **kwargs):
             super().__init__(feed_latency_s=0.0, finalize_latency_s=0.0)
 
+    monkeypatch.setenv("LOCALAI_LLM_MODEL", "test-llm")
     monkeypatch.setattr(cal, "DATA_DIR", tmp_path)
     monkeypatch.setattr(cal, "run_voice_turn", fake_turn)
     monkeypatch.setattr(cal, "ParakeetNativeEngine", FastFakeEngine)
@@ -254,13 +255,14 @@ async def test_calibration_feeder_exception_records_error_and_zero_streams(tmp_p
     import services.streaming_bridge.calibrate as cal
     from services.streaming_bridge.engines.fake_engine import FakeStreamingEngine
 
-    async def fake_turn(client, base_url, tts_url, headers):
+    async def fake_turn(client, base_url, tts_url, headers, **kwargs):
         return (50.0, 50.0, 100.0)
 
     class CrashingEngine(FakeStreamingEngine):
         def __init__(self, *args, **kwargs):
             super().__init__(crash_on_feed_call=2)
 
+    monkeypatch.setenv("LOCALAI_LLM_MODEL", "test-llm")
     monkeypatch.setattr(cal, "DATA_DIR", tmp_path)
     monkeypatch.setattr(cal, "run_voice_turn", fake_turn)
     monkeypatch.setattr(cal, "ParakeetNativeEngine", CrashingEngine)
@@ -291,7 +293,7 @@ async def test_calibration_tags_voice_turn_vs_topup_chunks(tmp_path, monkeypatch
 
     real_sleep = cal.asyncio.sleep
 
-    async def slow_turn(client, base_url, tts_url, headers):
+    async def slow_turn(client, base_url, tts_url, headers, **kwargs):
         await real_sleep(0.03)
         return (15.0, 15.0, 30.0)
 
@@ -299,6 +301,7 @@ async def test_calibration_tags_voice_turn_vs_topup_chunks(tmp_path, monkeypatch
         def __init__(self, *args, **kwargs):
             super().__init__(feed_latency_s=0.0, finalize_latency_s=0.0)
 
+    monkeypatch.setenv("LOCALAI_LLM_MODEL", "test-llm")
     monkeypatch.setattr(cal, "DATA_DIR", tmp_path)
     monkeypatch.setattr(cal, "run_voice_turn", slow_turn)
     monkeypatch.setattr(cal, "ParakeetNativeEngine", FastFakeEngine)
@@ -398,7 +401,7 @@ async def test_paused_mode_calibration_uses_scheduler_and_passes(tmp_path, monke
 
     real_sleep = cal.asyncio.sleep
 
-    async def slow_turn(client, base_url, tts_url, headers):
+    async def slow_turn(client, base_url, tts_url, headers, **kwargs):
         await real_sleep(0.02)
         return (10.0, 10.0, 20.0)
 
@@ -406,6 +409,7 @@ async def test_paused_mode_calibration_uses_scheduler_and_passes(tmp_path, monke
         def __init__(self, *args, **kwargs):
             super().__init__(feed_latency_s=0.0, finalize_latency_s=0.0)
 
+    monkeypatch.setenv("LOCALAI_LLM_MODEL", "test-llm")
     monkeypatch.setattr(cal, "DATA_DIR", tmp_path)
     monkeypatch.setattr(cal, "run_voice_turn", slow_turn)
     monkeypatch.setattr(cal, "ParakeetNativeEngine", FastFakeEngine)
@@ -572,3 +576,41 @@ def test_resolve_parakeet_library_prefers_cuda_over_cpu(monkeypatch, tmp_path):
     # Directory override in STREAMING_NATIVE_LIB_PATH resolves to libparakeet.so inside it
     monkeypatch.setenv("STREAMING_NATIVE_LIB_PATH", str(cpu_lib.parent))
     assert resolve_parakeet_library() == str(cpu_lib.resolve())
+
+
+def test_calibrate_dynamic_model_discovery(monkeypatch):
+    """get_llm_model, get_stt_model, get_tts_voice resolve CLI > env > live API."""
+    from services.streaming_bridge import calibrate as cal
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, timeout=5.0):
+        if url.endswith("/v1/models") and "8080" in url:
+            return FakeResp(200, {"data": [
+                {"id": "parakeet-cpp-realtime-scene"},
+                {"id": "llama-3.2-1b-instruct:q4_k_m"},
+            ]})
+        if url.endswith("/v1/voices"):
+            return FakeResp(200, {"voices": [{"voice_id": "af_sky"}]})
+        return FakeResp(404, {})
+
+    monkeypatch.delenv("LOCALAI_LLM_MODEL", raising=False)
+    monkeypatch.delenv("LOCALAI_STT_MODEL", raising=False)
+    monkeypatch.delenv("LOCALTTS_VOICE", raising=False)
+    monkeypatch.delenv("LOCAL_TTS_VOICE_ID", raising=False)
+    monkeypatch.setattr(cal.httpx, "get", fake_get)
+
+    assert cal.get_llm_model("http://127.0.0.1:8080") == "llama-3.2-1b-instruct:q4_k_m"
+    assert cal.get_stt_model("http://127.0.0.1:8080") == "parakeet-cpp-realtime-scene"
+    assert cal.get_tts_voice("http://127.0.0.1:8880") == "af_sky"
+
+    # CLI overrides win
+    assert cal.get_llm_model("http://127.0.0.1:8080", cli_override="mistral:7b") == "mistral:7b"
+    assert cal.get_stt_model("http://127.0.0.1:8080", cli_override="parakeet-eou") == "parakeet-eou"
+    assert cal.get_tts_voice("http://127.0.0.1:8880", cli_override="bf_emma") == "bf_emma"
