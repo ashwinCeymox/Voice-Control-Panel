@@ -1,8 +1,12 @@
 """Unified Model Registry REST Endpoints."""
 
+import logging
+import traceback
 from typing import Optional, Dict, Any
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
 
 from app.core.security import require_api_key, require_admin_key
 from app.services.key_manager import ApiKeyRecord
@@ -28,41 +32,48 @@ async def list_models(
     user: str = Depends(require_api_key),
 ):
     """List registered models with optional capability filtering."""
-    registered = await model_registry.list_models(
-        task=task,
-        kind=kind,
-        installed=installed,
-        available=available,
-        include_unclassified=False,
-    )
-
-    data = [
-        ModelInfo(
-            id=m["id"],
-            name=m.get("display_name") or m["id"],
-            display_name=m.get("display_name"),
-            owned_by=m.get("engine", "local"),
-            type=m.get("task"),
-            task=m.get("task"),
-            kind=m.get("kind"),
-            engine=m.get("engine"),
-            runtime=m.get("runtime"),
-            available=m.get("available", True),
-            unavailable_reason=m.get("unavailable_reason"),
-            installed=m.get("installed", True),
-            size_mb=m.get("size_mb", 0),
-            streaming_mode=m.get("streaming_mode", "none"),
-            streaming_backend=m.get("streaming_backend"),
-            transports=m.get("transports", []),
+    try:
+        registered = await model_registry.list_models(
+            task=task,
+            kind=kind,
+            installed=installed,
+            available=available,
+            include_unclassified=False,
         )
-        for m in registered
-    ]
 
-    return {
-        "object": "list",
-        "data": data,
-        "models": registered,
-    }
+        data = [
+            ModelInfo(
+                id=m["id"],
+                name=m.get("display_name") or m["id"],
+                display_name=m.get("display_name"),
+                owned_by=m.get("engine", "local"),
+                type=m.get("task"),
+                task=m.get("task"),
+                kind=m.get("kind"),
+                engine=m.get("engine"),
+                runtime=m.get("runtime"),
+                available=m.get("available", True),
+                unavailable_reason=m.get("unavailable_reason"),
+                installed=m.get("installed", True),
+                size_mb=m.get("size_mb", 0),
+                streaming_mode=m.get("streaming_mode", "none"),
+                streaming_backend=m.get("streaming_backend"),
+                transports=m.get("transports", []),
+            )
+            for m in registered
+        ]
+
+        return {
+            "object": "list",
+            "data": data,
+            "models": registered,
+        }
+    except Exception as e:
+        logger.error("Error in /v1/models: %s", e)
+        logger.error(traceback.format_exc())
+        print(f"ERROR in /v1/models: {e}", flush=True)
+        traceback.print_exc()
+        raise
 
 
 @router.get("/admin/models")

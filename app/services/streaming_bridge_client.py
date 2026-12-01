@@ -104,25 +104,28 @@ def resolve_stt_streaming_metadata(
     runtime: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Single source of truth for STT transports, streaming_mode, and streaming_backend."""
-    low = (model_id or "").lower()
-    if (
-        provider == "stream-stt"
-        or engine == "streaming-stt"
-        or runtime == "sherpa-onnx"
-        or any(k in low for k in ("sherpa", "zipformer"))
-    ):
-        return {
-            "transports": ["ws_stream_native"],
-            "streaming_mode": "native",
-            "streaming_backend": "sherpa",
-        }
+    try:
+        low = (model_id or "").lower()
+        if (
+            provider == "stream-stt"
+            or engine == "streaming-stt"
+            or runtime == "sherpa-onnx"
+            or any(k in low for k in ("sherpa", "zipformer"))
+        ):
+            return {
+                "transports": ["ws_stream_native"],
+                "streaming_mode": "native",
+                "streaming_backend": "sherpa",
+            }
 
-    if native_service_available(model_id):
-        return {
-            "transports": ["batch_http", "ws_stream_native"],
-            "streaming_mode": "native",
-            "streaming_backend": "parakeet_native",
-        }
+        if native_service_available(model_id):
+            return {
+                "transports": ["batch_http", "ws_stream_native"],
+                "streaming_mode": "native",
+                "streaming_backend": "parakeet_native",
+            }
+    except Exception as exc:
+        logger.warning("Failed resolving streaming metadata for %s: %s", model_id, exc)
 
     return {
         "transports": ["batch_http"],

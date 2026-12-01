@@ -683,3 +683,63 @@ def test_parakeet_scene_model_eligible_for_native_streaming(tmp_path, monkeypatc
     assert sbc.is_native_parakeet_eligible("nonexistent-model") is False
     monkeypatch.setattr(sbc, "_find_parakeet_yaml_config", lambda m: (_ for _ in ()).throw(RuntimeError("boom")))
     assert sbc.is_native_parakeet_eligible("parakeet-cpp-realtime-scene") is False
+
+
+def test_models_endpoint_with_real_yaml_files(tmp_path, monkeypatch):
+    """Simulate pod environment with actual model YAML and GGUF files and call GET /v1/models."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.core.config import settings
+    from app.services import streaming_bridge_client as sbc
+    from app.services.model_registry import model_registry
+    from services.streaming_bridge import calibrate as cal
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "parakeet-cpp-realtime-scene.yaml").write_text(
+        "backend: parakeet-cpp\nknown_usecases:\n  - transcript\n"
+        "name: parakeet-cpp-realtime-scene\nparameters:\n  model: parakeet-cpp/realtime_eou_120m-v1-f16.gguf\n"
+    )
+    gguf_dir = models_dir / "parakeet-cpp"
+    gguf_dir.mkdir()
+    (gguf_dir / "realtime_eou_120m-v1-f16.gguf").write_bytes(b"\x00")
+    (models_dir / "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.yaml").write_text(
+        "backend: sherpa-onnx\nname: sherpa-onnx-streaming-zipformer-en-20M-2023-02-17\n"
+        "parameters:\n  model: sherpa-onnx/streaming-zipformer-en-20M-2023-02-17.onnx\n"
+    )
+
+    monkeypatch.setattr(settings, "LOCALAI_MODELS_PATH", str(models_dir))
+    monkeypatch.setattr(settings, "STT_STREAM_NATIVE_ENABLED", True)
+    monkeypatch.setattr(settings, "STREAMING_BRIDGE_INTERNAL_TOKEN", "tok-pod")
+    monkeypatch.setattr(cal, "is_host_calibrated_and_passing", lambda m: (True, "ok", {"admitted_streams": 1}))
+
+    assert sbc.is_native_parakeet_eligible("parakeet-cpp-realtime-scene") is True
+    assert sbc.is_native_parakeet_eligible("sherpa-onnx-streaming-zipformer-en-20M-2023-02-17") is False
+
+    async def fake_scan_localai():
+        meta = sbc.resolve_stt_streaming_metadata("parakeet-cpp-realtime-scene", engine="localai", runtime="parakeet.cpp")
+        return [{
+            "id": "parakeet-cpp-realtime-scene",
+            "display_name": "parakeet-cpp-realtime-scene",
+            "task": "stt",
+            "kind": "streaming",
+            "engine": "localai",
+            "runtime": "parakeet.cpp",
+            "installed": True,
+            "available": True,
+            **meta,
+        }]
+
+    async def fake_empty():
+        return []
+
+    model_registry.invalidate_cache()
+    monkeypatch.setattr(model_registry, "scan_localai_models", fake_scan_localai)
+    monkeypatch.setattr(model_registry, "scan_streaming_stt_models", fake_empty)
+    monkeypatch.setattr(model_registry, "scan_local_tts_models", fake_empty)
+
+    with TestClient(app) as client:
+        r = client.get("/v1/models?task=stt", headers={"Authorization": f"Bearer {settings.ADMIN_API_KEY}"})
+        assert r.status_code == 200
+        items = r.json()["data"]
+        assert any(m["id"] == "parakeet-cpp-realtime-scene" and m["streaming_backend"] == "parakeet_native" for m in items)
