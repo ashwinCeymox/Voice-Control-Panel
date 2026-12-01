@@ -146,7 +146,9 @@ case "${COMMAND}" in
         init_env
         if [ "${SKIP_INSTALL}" != "true" ]; then
             install_localai_engine
+            ensure_cpu_parakeet_backend "${LOCALAI_EXEC:-}"
         fi
+        configure_parakeet_lib_path
         resolve_all_ports
 
         # Seed initial super admin in SQLite DB if table is empty (never written to .env)
@@ -171,6 +173,7 @@ case "${COMMAND}" in
         if [ "${SKIP_INSTALL}" != "true" ]; then
             run_installer
         fi
+        configure_parakeet_lib_path
         resolve_all_ports
 
         # Seed initial super admin in SQLite DB if table is empty (never written to .env)

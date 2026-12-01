@@ -543,3 +543,32 @@ async def test_stream_only_omp_threads_override(monkeypatch, tmp_path):
     )
 
     assert seen_omp == [None, "4", "8"]
+
+
+def test_resolve_parakeet_library_prefers_cuda_over_cpu(monkeypatch, tmp_path):
+    """resolve_parakeet_library prefers cuda13 > cuda12 > cpu and accepts dir or file env override."""
+    import platform as plat
+    from services.streaming_bridge.engines.parakeet_native import resolve_parakeet_library
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("STREAMING_NATIVE_LIB_PATH", raising=False)
+    monkeypatch.setattr(plat, "system", lambda: "Linux")
+
+    cpu_lib = tmp_path / "backends" / "cpu-parakeet-cpp" / "lib" / "libparakeet.so"
+    cuda12_lib = tmp_path / "backends" / "cuda12-parakeet-cpp" / "lib" / "libparakeet.so"
+    cuda13_lib = tmp_path / "backends" / "cuda13-parakeet-cpp" / "lib" / "libparakeet.so"
+    cpu_lib.parent.mkdir(parents=True, exist_ok=True)
+    cpu_lib.write_bytes(b"cpu")
+    assert resolve_parakeet_library() == str(cpu_lib.resolve())
+
+    cuda12_lib.parent.mkdir(parents=True, exist_ok=True)
+    cuda12_lib.write_bytes(b"cuda12")
+    assert resolve_parakeet_library() == str(cuda12_lib.resolve())
+
+    cuda13_lib.parent.mkdir(parents=True, exist_ok=True)
+    cuda13_lib.write_bytes(b"cuda13")
+    assert resolve_parakeet_library() == str(cuda13_lib.resolve())
+
+    # Directory override in STREAMING_NATIVE_LIB_PATH resolves to libparakeet.so inside it
+    monkeypatch.setenv("STREAMING_NATIVE_LIB_PATH", str(cpu_lib.parent))
+    assert resolve_parakeet_library() == str(cpu_lib.resolve())

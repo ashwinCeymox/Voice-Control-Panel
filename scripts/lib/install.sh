@@ -219,6 +219,63 @@ install_node_and_frontend() {
     fi
 }
 
+# Detect best available parakeet shared library (CUDA 13 > CUDA 12 > CPU > catch-all)
+detect_parakeet_backend() {
+    local root="${ROOT_DIR:-$(pwd)}"
+    local candidates=(
+        "${root}/backends/cuda13-parakeet-cpp/lib"
+        "${root}/backends/cuda12-parakeet-cpp/lib"
+        "${root}/backends/cpu-parakeet-cpp/lib"
+    )
+
+    local dir
+    for dir in "${candidates[@]}"; do
+        if [ -f "${dir}/libparakeet.so" ]; then
+            echo "${dir}/libparakeet.so"
+            return 0
+        fi
+    done
+
+    local found
+    found="$(find "${root}/backends" -name "libparakeet.so" -type f 2>/dev/null | head -n 1 || true)"
+    if [ -n "${found}" ]; then
+        echo "${found}"
+        return 0
+    fi
+
+    return 1
+}
+
+# Auto-detect and persist STREAMING_NATIVE_LIB_PATH into .env if unset/empty
+configure_parakeet_lib_path() {
+    local root="${ROOT_DIR:-$(pwd)}"
+    local env_file="${root}/.env"
+    local existing=""
+    if [ -f "${env_file}" ]; then
+        existing="$(grep '^STREAMING_NATIVE_LIB_PATH=' "${env_file}" 2>/dev/null | tail -n 1 | cut -d'=' -f2- || true)"
+    fi
+
+    if [ -n "${existing}" ]; then
+        export STREAMING_NATIVE_LIB_PATH="${existing}"
+        log_info "Using STREAMING_NATIVE_LIB_PATH from .env: ${existing}"
+        return 0
+    fi
+
+    local detected_path=""
+    detected_path="$(detect_parakeet_backend || true)"
+    if [ -n "${detected_path}" ]; then
+        if command -v set_env_val >/dev/null 2>&1; then
+            set_env_val "STREAMING_NATIVE_LIB_PATH" "${detected_path}"
+        else
+            echo "STREAMING_NATIVE_LIB_PATH=${detected_path}" >> "${env_file}"
+        fi
+        export STREAMING_NATIVE_LIB_PATH="${detected_path}"
+        log_ok "Auto-detected parakeet backend at: ${detected_path}"
+    else
+        log_warn "No parakeet backend found in backends/. Native streaming STT will remain unavailable."
+    fi
+}
+
 # Ensure CPU parakeet-cpp backend is installed on non-NVIDIA Linux hosts (avoid ROCm misdetection on AMD CPU)
 ensure_cpu_parakeet_backend() {
     local localai_bin="${1:-${LOCALAI_EXEC:-}}"

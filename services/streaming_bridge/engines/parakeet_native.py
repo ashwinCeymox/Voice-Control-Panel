@@ -45,32 +45,50 @@ class _NativeStreamState:
 
 
 def resolve_parakeet_library(explicit_path: Optional[str] = None) -> Optional[str]:
-    """Locate libparakeet shared library at runtime without hardcoded platform paths."""
-    if explicit_path and explicit_path.strip():
-        cand = Path(explicit_path.strip())
+    """Locate libparakeet shared library at runtime (CUDA > CPU > catch-all)."""
+    ext = "libparakeet.dylib" if platform.system() == "Darwin" else "libparakeet.so"
+
+    def _resolve_candidate(raw: Optional[str]) -> Optional[str]:
+        if not raw or not raw.strip():
+            return None
+        cand = Path(raw.strip())
         if cand.is_file():
             return str(cand.resolve())
-        return str(cand)
+        if cand.is_dir() and (cand / ext).is_file():
+            return str((cand / ext).resolve())
+        return None
 
-    env_path = os.environ.get("STREAMING_NATIVE_LIB_PATH")
-    if env_path and Path(env_path).is_file():
-        return str(Path(env_path).resolve())
+    hit = _resolve_candidate(explicit_path)
+    if hit:
+        return hit
+    if explicit_path and explicit_path.strip():
+        return str(Path(explicit_path.strip()))
 
-    ext = "libparakeet.dylib" if platform.system() == "Darwin" else "libparakeet.so"
-    search_roots = [
-        Path("backends/cpu-parakeet-cpp/lib") / ext,
-        Path("backends") / ("metal-parakeet-cpp" if platform.system() == "Darwin" else "cpu-parakeet-cpp") / "lib" / ext,
-        Path("../LocalAI/backends/cpu-parakeet-cpp/lib") / ext,
-    ]
+    env_hit = _resolve_candidate(os.environ.get("STREAMING_NATIVE_LIB_PATH"))
+    if env_hit:
+        return env_hit
+
+    if platform.system() == "Darwin":
+        search_roots = [
+            Path("backends/metal-parakeet-cpp/lib") / ext,
+            Path("backends/cpu-parakeet-cpp/lib") / ext,
+        ]
+    else:
+        search_roots = [
+            Path("backends/cuda13-parakeet-cpp/lib") / ext,
+            Path("backends/cuda12-parakeet-cpp/lib") / ext,
+            Path("backends/cpu-parakeet-cpp/lib") / ext,
+            Path("../LocalAI/backends/cpu-parakeet-cpp/lib") / ext,
+        ]
     for p in search_roots:
         if p.is_file():
             return str(p.resolve())
 
     backends_dir = Path("backends")
     if backends_dir.is_dir():
-        for hit in sorted(backends_dir.rglob(ext)):
-            if hit.is_file():
-                return str(hit.resolve())
+        for found in sorted(backends_dir.rglob(ext)):
+            if found.is_file():
+                return str(found.resolve())
     return None
 
 
