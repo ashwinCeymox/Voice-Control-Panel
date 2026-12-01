@@ -147,12 +147,13 @@ export const STTPlayground: React.FC = () => {
   };
 
   const isEligibleForMode = (m: STTModelItem, targetMode: 'batch' | 'streaming') => {
+    if (m.id.toLowerCase().includes('diariz')) return false;
     if (m.available === false) return false;
     if (m.installed === false || (m.install_status && m.install_status !== 'installed')) return false;
     if (targetMode === 'streaming') {
       return m.kind === 'streaming' && resolveSttStreamingUi(m, 'streaming').isNative;
     }
-    return m.kind === 'batch';
+    return !resolveSttStreamingUi(m, 'streaming').isNative || m.kind === 'batch';
   };
 
   // Sync selectedModel whenever mode or installedModels change
@@ -688,37 +689,71 @@ export const STTPlayground: React.FC = () => {
           </label>
           <select
             value={selectedModel}
-            onChange={(e) => setSelectedModel(e.target.value)}
-            disabled={currentModels.length === 0 || isStreaming || isRecording}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              const picked = installedModels.find((m) => m.id === nextId);
+              if (picked) {
+                const isPickedNative = isEligibleForMode(picked, 'streaming');
+                if (mode === 'streaming' && !isPickedNative) {
+                  setMode('batch');
+                } else if (mode === 'batch' && isPickedNative && picked.kind === 'streaming') {
+                  setMode('streaming');
+                }
+              }
+              setSelectedModel(nextId);
+            }}
+            disabled={(currentModels.length === 0 && installedModels.filter((m) => isEligibleForMode(m, mode === 'streaming' ? 'batch' : 'streaming')).length === 0) || isStreaming || isRecording}
             className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-sky-500 disabled:opacity-50"
           >
-            {currentModels.length === 0 ? (
-              <option value="" disabled>No {mode} model installed</option>
-            ) : (
-              currentModels.map((m) => {
-                const uiSpec = resolveSttStreamingUi(m, mode);
-                let reasonText = '';
-                let optionTitle: string | undefined;
-                if (m.available === false) {
-                  reasonText = ` [Unavailable: ${m.unavailable_reason || 'runtime missing'}]`;
-                  optionTitle = m.unavailable_reason || 'Model file not downloaded';
-                } else if (uiSpec.isStreamingDisabled) {
-                  reasonText = ' [Disabled: STREAMING_UNAVAILABLE]';
-                  const idLow = m.id.toLowerCase();
-                  optionTitle = idLow.includes('nemo')
-                    ? 'Batch-only engine — not compatible with native streaming bridge'
-                    : idLow.includes('parakeet')
-                    ? 'GPU calibration not passed or model file not downloaded'
-                    : 'Model file not downloaded';
-                }
-
+            {(() => {
+              const streamingList = installedModels.filter((m) => isEligibleForMode(m, 'streaming'));
+              const batchList = installedModels.filter((m) => isEligibleForMode(m, 'batch'));
+              if (streamingList.length === 0 && batchList.length === 0) {
+                return <option value="" disabled>No {mode} model installed</option>;
+              }
+              const renderOption = (m: STTModelItem, forceMode?: 'streaming' | 'batch') => {
+                const uiSpec = resolveSttStreamingUi(m, forceMode);
                 return (
-                  <option key={m.id} value={m.id} disabled={uiSpec.isStreamingDisabled} title={optionTitle}>
-                    {uiSpec.labelPrefix}{m.name !== m.id ? `${m.name} (${m.id})` : m.id}{reasonText}
+                  <option key={m.id} value={m.id}>
+                    {uiSpec.labelPrefix}{m.name !== m.id ? `${m.name} (${m.id})` : m.id}
                   </option>
                 );
-              })
-            )}
+              };
+              if (mode === 'streaming') {
+                return (
+                  <>
+                    <optgroup label="Streaming Models">
+                      {streamingList.length === 0 ? (
+                        <option value="" disabled>No native streaming model available</option>
+                      ) : (
+                        streamingList.map((m) => renderOption(m, 'streaming'))
+                      )}
+                    </optgroup>
+                    {batchList.length > 0 && (
+                      <optgroup label="Switch to Batch Models">
+                        {batchList.map((m) => renderOption(m, 'batch'))}
+                      </optgroup>
+                    )}
+                  </>
+                );
+              }
+              return (
+                <>
+                  <optgroup label="Batch Models">
+                    {batchList.length === 0 ? (
+                      <option value="" disabled>No batch model available</option>
+                    ) : (
+                      batchList.map((m) => renderOption(m, 'batch'))
+                    )}
+                  </optgroup>
+                  {streamingList.length > 0 && (
+                    <optgroup label="Switch to Streaming Models">
+                      {streamingList.map((m) => renderOption(m, 'streaming'))}
+                    </optgroup>
+                  )}
+                </>
+              );
+            })()}
           </select>
 
           {selectedModel && (() => {
