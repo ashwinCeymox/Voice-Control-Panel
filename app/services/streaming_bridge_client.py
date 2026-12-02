@@ -61,13 +61,67 @@ def is_ctc_decoder_model(model_id: Optional[str], yaml_text: Optional[str] = Non
     return False
 
 
-def is_native_parakeet_eligible(model_id: Optional[str]) -> bool:
+def is_cache_aware_streaming_model(
+    model_id: Optional[str],
+    yaml_data: Optional[Dict[str, Any]] = None,
+    yaml_text: Optional[str] = None,
+) -> bool:
+    """Allowlist check: return True only for confirmed cache-aware streaming models."""
+    low = (model_id or "").strip().lower()
+    if not low:
+        return False
+
+    # Explicit exclusions (diarization, CTC, silero-vad, offline/batch)
+    if (
+        "diariz" in low
+        or "silero-vad" in low
+        or "silero_vad" in low
+        or "offline" in low
+        or "batch" in low
+        or is_ctc_decoder_model(low, yaml_text)
+    ):
+        return False
+
+    # Allowlist 1: confirmed cache-aware streaming / realtime EOU model names
+    if any(tok in low for tok in ("streaming", "realtime", "_eou", "-eou")):
+        return True
+
+    # Allowlist 2: explicit YAML flags (cache_aware / streaming_capable)
+    parsed = yaml_data
+    if parsed is None and yaml_text:
+        try:
+            import yaml
+
+            raw = yaml.safe_load(yaml_text)
+            if isinstance(raw, dict):
+                parsed = raw
+        except Exception:
+            parsed = None
+
+    if isinstance(parsed, dict):
+        params = parsed.get("parameters") if isinstance(parsed.get("parameters"), dict) else {}
+        if (
+            parsed.get("cache_aware") is True
+            or parsed.get("streaming_capable") is True
+            or params.get("cache_aware") is True
+            or params.get("streaming_capable") is True
+        ):
+            return True
+
+    # Safe default: unknown parakeet-cpp models default to batch
+    return False
+
+
+def is_native_parakeet_eligible(
+    model_id: Optional[str],
+    yaml_data: Optional[Dict[str, Any]] = None,
+) -> bool:
     """Determine if a model is eligible for native :8089 parakeet.cpp streaming.
 
-    Uses the same `resolve_streaming_model_gguf` resolver as the :8089 bridge
-    daemon when a LocalAI YAML exists, so eligibility never diverges from what
-    `calibrate.py` and `services/streaming_bridge/server.py` can load.
-    Excludes CTC/tdt_ctc models because `libparakeet.so` only supports TDT streaming.
+    Uses an allowlist (`is_cache_aware_streaming_model`) so only confirmed
+    cache-aware streaming models are routed to :8089; CTC, silero-vad, and
+    unknown variants default to batch. When a LocalAI YAML exists on disk,
+    also verifies `resolve_streaming_model_gguf`.
     Never raises; returns False on any error.
     """
     try:
@@ -78,8 +132,8 @@ def is_native_parakeet_eligible(model_id: Optional[str]) -> bool:
         if "diariz" in low:
             return False
 
-        yaml_txt = _find_parakeet_yaml_config(model_id)
-        if is_ctc_decoder_model(low, yaml_txt):
+        yaml_txt = _find_parakeet_yaml_config(model_id) if yaml_data is None else None
+        if not is_cache_aware_streaming_model(model_id, yaml_data=yaml_data, yaml_text=yaml_txt):
             return False
 
         if yaml_txt is not None:
@@ -87,9 +141,7 @@ def is_native_parakeet_eligible(model_id: Optional[str]) -> bool:
 
             return resolve_streaming_model_gguf(str(model_id).strip()) is not None
 
-        return "parakeet-cpp" in low and any(
-            k in low for k in ("eou", "realtime", "scene", "nemotron", "tdt")
-        )
+        return "parakeet-cpp" in low
     except Exception as exc:
         logger.debug("Native parakeet eligibility check failed for %s: %s", model_id, exc)
         return False

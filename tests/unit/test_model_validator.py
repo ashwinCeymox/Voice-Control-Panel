@@ -486,18 +486,18 @@ async def test_tdt_model_streaming_eligible(tmp_path: Path):
 
     for tdt_id in (
         "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
-        "parakeet-cpp-tdt-0.6b-v3-silero-vad",
+        "parakeet-cpp-realtime-scene",
     ):
         assert is_ctc_decoder_model(tdt_id) is False
         assert is_native_parakeet_eligible(tdt_id) is True
 
     v = ModelValidator()
-    model_id = "parakeet-cpp-tdt-0.6b-v3-silero-vad"
+    model_id = "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b"
     sub = tmp_path / "parakeet-cpp"
     sub.mkdir()
-    (sub / "tdt-0.6b-v3.gguf").write_bytes(b"GGUF")
+    (sub / "nemotron-3.5-asr-streaming-0.6b.gguf").write_bytes(b"GGUF")
     (tmp_path / f"{model_id}.yaml").write_text(
-        f"name: {model_id}\nbackend: parakeet-cpp\nparameters:\n  model: parakeet-cpp/tdt-0.6b-v3.gguf\n",
+        f"name: {model_id}\nbackend: parakeet-cpp\nparameters:\n  model: parakeet-cpp/nemotron-3.5-asr-streaming-0.6b.gguf\n",
         encoding="utf-8",
     )
     with (
@@ -509,6 +509,51 @@ async def test_tdt_model_streaming_eligible(tmp_path: Path):
     assert res.decoder_type == "tdt"
     assert res.streaming_eligible is True
     assert res.recommended_runtime == "native_bridge"
+
+
+@pytest.mark.asyncio
+async def test_silero_vad_not_streaming_eligible(tmp_path: Path):
+    """silero-vad models are not cache-aware -> batch only."""
+    from app.services.streaming_bridge_client import is_native_parakeet_eligible
+
+    model_id = "parakeet-cpp-tdt-0.6b-v3-silero-vad"
+    assert is_native_parakeet_eligible(model_id) is False
+
+    v = ModelValidator()
+    sub = tmp_path / "parakeet-cpp"
+    sub.mkdir()
+    (sub / "tdt-0.6b-v3-silero-vad.gguf").write_bytes(b"GGUF")
+    (tmp_path / f"{model_id}.yaml").write_text(
+        f"name: {model_id}\nbackend: parakeet-cpp\nparameters:\n  model: parakeet-cpp/tdt-0.6b-v3-silero-vad.gguf\n",
+        encoding="utf-8",
+    )
+    with (
+        patch.object(v, "_check_library", new=AsyncMock(return_value=True)),
+        patch.object(v, "_check_runtime_port", new=AsyncMock(return_value=True)),
+    ):
+        res = await v.validate_post_install(model_id, models_dir=str(tmp_path))
+    assert res.valid is True
+    assert res.streaming_eligible is False
+    assert res.recommended_runtime == "localai_batch"
+    assert any("not a cache-aware streaming model" in w for w in res.warnings)
+
+
+def test_streaming_model_eligible():
+    """Models with 'streaming' in name or explicit YAML flag are cache-aware -> streaming OK."""
+    from app.services.streaming_bridge_client import is_native_parakeet_eligible
+
+    assert is_native_parakeet_eligible("parakeet-cpp-nemotron-3.5-asr-streaming-0.6b") is True
+    assert is_native_parakeet_eligible(
+        "parakeet-cpp-custom-model",
+        yaml_data={"backend": "parakeet-cpp", "parameters": {"cache_aware": True}},
+    ) is True
+
+
+def test_unknown_parakeet_defaults_to_batch():
+    """Unknown parakeet-cpp models default to batch (safe default)."""
+    from app.services.streaming_bridge_client import is_native_parakeet_eligible
+
+    assert is_native_parakeet_eligible("parakeet-cpp-some-new-model-v4") is False
 
 
 @pytest.mark.asyncio

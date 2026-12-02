@@ -717,6 +717,7 @@ export const STTPlayground: React.FC = () => {
                 const uiSpec = resolveSttStreamingUi(m, forceMode);
                 const idLow = m.id.toLowerCase();
                 const isCtc = idLow.includes('_ctc') || idLow.includes('-ctc') || idLow.includes('ctc_');
+                const isSileroVad = idLow.includes('silero-vad') || idLow.includes('silero_vad');
                 const runtimeLabel =
                   uiSpec.streamingBackend === 'sherpa' || idLow.includes('sherpa')
                     ? 'sherpa-onnx'
@@ -732,6 +733,8 @@ export const STTPlayground: React.FC = () => {
                   forceMode === 'batch'
                     ? isCtc
                       ? ' (batch, CTC)'
+                      : isSileroVad
+                      ? ' (batch, not cache-aware)'
                       : runtimeLabel
                       ? ` (${runtimeLabel})`
                       : ''

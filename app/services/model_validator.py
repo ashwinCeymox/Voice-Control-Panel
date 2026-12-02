@@ -512,9 +512,19 @@ class ModelValidator:
         decoder_type: Optional[str] = None
         streaming_eligible: Optional[bool] = bool(reqs.get("streaming_capable")) if reqs else False
         if backend == "parakeet-cpp":
+            from app.services.streaming_bridge_client import is_cache_aware_streaming_model
+
             decoder_type = self._detect_decoder_type(model_id, yaml_data)
             supported = reqs.get("supported_decoders", []) if reqs else []
             unsupported = reqs.get("unsupported_decoders", []) if reqs else []
+            is_cache_aware = is_cache_aware_streaming_model(model_id, yaml_data=yaml_data)
+
+            checks.append({
+                "name": "streaming_capable",
+                "passed": True,
+                "detail": "Streaming (cache-aware)" if is_cache_aware else "Batch only (not cache-aware)",
+            })
+
             if decoder_type in unsupported:
                 streaming_eligible = False
                 recommended_runtime = "localai_batch"
@@ -524,17 +534,27 @@ class ModelValidator:
                 )
                 warnings.append(msg)
                 checks.append({"name": "decoder_architecture", "passed": False, "detail": msg})
+            elif not is_cache_aware:
+                streaming_eligible = False
+                recommended_runtime = "localai_batch"
+                msg = (
+                    "Model is parakeet-cpp but not cache-aware streaming. "
+                    "Will work in batch mode only. Error if streamed: "
+                    "'model is not a cache-aware streaming model'"
+                )
+                warnings.append(msg)
             elif decoder_type and decoder_type not in supported:
                 msg = f"Unknown decoder type '{decoder_type}'. Streaming may not work."
                 warnings.append(msg)
                 checks.append({"name": "decoder_architecture", "passed": False, "detail": msg})
-            elif decoder_type:
+            else:
                 streaming_eligible = True
-                checks.append({
-                    "name": "decoder_architecture",
-                    "passed": True,
-                    "detail": f"Decoder '{decoder_type}' supported for native streaming",
-                })
+                if decoder_type:
+                    checks.append({
+                        "name": "decoder_architecture",
+                        "passed": True,
+                        "detail": f"Decoder '{decoder_type}' supported for native streaming",
+                    })
 
         return ValidationResult(
             valid=len(errors) == 0,

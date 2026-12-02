@@ -247,20 +247,26 @@ class ModelRegistryService:
                 else:
                     runtime = "whisper.cpp"
 
-                from app.services.streaming_bridge_client import is_ctc_decoder_model
+                from app.services.streaming_bridge_client import (
+                    is_cache_aware_streaming_model,
+                    is_ctc_decoder_model,
+                )
 
                 is_ctc = is_ctc_decoder_model(lower_mid)
-                is_streaming = (
-                    not is_ctc
-                    and runtime != "nemo-speech-cpp"
-                    and (
-                        runtime in ("sherpa-onnx", "parakeet.cpp")
-                        or any(
-                            k in lower_mid
-                            for k in ("realtime", "streaming", "stream", "online", "eou", "zipformer", "sherpa")
+                if runtime == "parakeet.cpp":
+                    is_streaming = is_cache_aware_streaming_model(mid)
+                else:
+                    is_streaming = (
+                        not is_ctc
+                        and runtime != "nemo-speech-cpp"
+                        and (
+                            runtime == "sherpa-onnx"
+                            or any(
+                                k in lower_mid
+                                for k in ("realtime", "streaming", "stream", "online", "eou", "zipformer", "sherpa")
+                            )
                         )
                     )
-                )
                 kind = "streaming" if is_streaming else "batch"
                 source = "metadata" if "transcript" in caps else "file-inference"
                 confidence = "high"
