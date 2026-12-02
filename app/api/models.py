@@ -136,3 +136,15 @@ async def rescan_models(
         "total": len(models),
         "models": models,
     }
+
+
+@router.get("/models/{model_id:path}/validate")
+async def validate_installed_model(
+    model_id: str,
+    admin: ApiKeyRecord = Depends(require_admin_key),
+):
+    """Run Phase 2 post-install validation on an installed model."""
+    from app.services.model_validator import model_validator
+
+    result = await model_validator.validate_post_install(model_id)
+    return result.to_dict()

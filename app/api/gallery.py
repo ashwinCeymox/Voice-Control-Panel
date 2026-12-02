@@ -1491,6 +1491,28 @@ async def _list_gallery_models_impl(
     return {"models": results}
 
 
+@router.post("/v1/gallery/validate-before-install")
+async def validate_before_install(
+    payload: Dict[str, Any],
+    admin: ApiKeyRecord = Depends(require_admin_key),
+):
+    """Run Phase 1 pre-download validation gate for a gallery model."""
+    from app.services.model_validator import model_validator
+
+    raw_id = payload.get("model_id")
+    model_id = validate_model_id(raw_id)
+    catalog_model = next((c for c in GALLERY_CATALOG if c["id"] == model_id), None)
+    gallery_meta = payload.get("gallery_meta") or catalog_model or {}
+    yaml_content = payload.get("yaml_content")
+
+    result = await model_validator.validate_pre_download(
+        model_id=model_id,
+        yaml_content=yaml_content,
+        gallery_meta=gallery_meta,
+    )
+    return result.to_dict()
+
+
 @router.post("/v1/models/install", status_code=202)
 async def start_install_job(
     payload: Dict[str, Any],

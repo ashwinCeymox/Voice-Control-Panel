@@ -1,0 +1,230 @@
+"""Unit tests for ModelValidator lifecycle validation pipeline."""
+
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.services.model_validator import BACKEND_REQUIREMENTS, ModelValidator
+
+
+def test_backend_requirements_registry():
+    for key in (
+        "parakeet-cpp",
+        "sherpa-onnx",
+        "nemo-speech-cpp",
+        "whisper-cpp",
+        "llama-cpp",
+        "kokoro-tts",
+    ):
+        assert key in BACKEND_REQUIREMENTS
+        assert "runtime_port" in BACKEND_REQUIREMENTS[key]
+        assert "runtime_name" in BACKEND_REQUIREMENTS[key]
+        assert "supported_tasks" in BACKEND_REQUIREMENTS[key]
+
+    assert BACKEND_REQUIREMENTS["parakeet-cpp"]["runtime_port"] == 8089
+    assert BACKEND_REQUIREMENTS["parakeet-cpp"]["runtime_name"] == "native_bridge"
+    assert "libparakeet.so" in BACKEND_REQUIREMENTS["parakeet-cpp"]["required_libs"]
+    assert BACKEND_REQUIREMENTS["sherpa-onnx"]["runtime_port"] == 8088
+
+
+def test_extract_backend_and_task():
+    v = ModelValidator()
+
+    assert (
+        v._extract_backend("parakeet-cpp-nemotron-3.5-asr-streaming-0.6b")
+        == "parakeet-cpp"
+    )
+    assert (
+        v._extract_task("parakeet-cpp-nemotron-3.5-asr-streaming-0.6b") == "stt"
+    )
+
+    assert v._extract_backend("nemo-parakeet-tdt-0.6b") == "nemo-speech-cpp"
+    assert v._extract_task("nemo-parakeet-tdt-0.6b") == "stt"
+
+    assert (
+        v._extract_backend("sherpa-onnx-streaming-zipformer-en-20m")
+        == "sherpa-onnx"
+    )
+    assert (
+        v._extract_backend("nemotron-3-embed-1b-q4", gallery_meta={"task": "embedding"})
+        == "llama-cpp"
+    )
+    assert (
+        v._extract_task("nemotron-3-embed-1b-q4", gallery_meta={"task": "embedding"})
+        == "embedding"
+    )
+
+    # Explicit YAML backend overrides name heuristics
+    assert (
+        v._extract_backend(
+            "custom-asr-model",
+            yaml_data={"backend": "parakeet-cpp"},
+        )
+        == "parakeet-cpp"
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_pre_download_parakeet_passes_when_lib_and_port_ok():
+    v = ModelValidator()
+    with (
+        patch.object(v, "_check_library", new=AsyncMock(return_value=True)),
+        patch.object(v, "_check_runtime_port", new=AsyncMock(return_value=True)),
+    ):
+        res = await v.validate_pre_download(
+            "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            yaml_content="name: parakeet-cpp-nemotron-3.5-asr-streaming-0.6b\nbackend: parakeet-cpp\n",
+        )
+    assert res.valid is True
+    assert res.phase == "pre_download"
+    assert res.backend == "parakeet-cpp"
+    assert res.task == "stt"
+    assert res.recommended_runtime == "native_bridge"
+    assert res.errors == []
+
+
+@pytest.mark.asyncio
+async def test_validate_pre_download_fails_when_libparakeet_missing():
+    v = ModelValidator()
+    with (
+        patch.object(v, "_check_library", new=AsyncMock(return_value=False)),
+        patch.object(v, "_check_runtime_port", new=AsyncMock(return_value=True)),
+    ):
+        res = await v.validate_pre_download(
+            "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            yaml_content="backend: parakeet-cpp\n",
+        )
+    assert res.valid is False
+    assert any("libparakeet.so" in err for err in res.errors)
+
+
+@pytest.mark.asyncio
+async def test_validate_pre_download_warns_when_port_offline():
+    v = ModelValidator()
+    with (
+        patch.object(v, "_check_library", new=AsyncMock(return_value=True)),
+        patch.object(v, "_check_runtime_port", new=AsyncMock(return_value=False)),
+    ):
+        res = await v.validate_pre_download("sherpa-onnx-streaming-zipformer-en-20m")
+    assert res.valid is True
+    assert any("8088" in w for w in res.warnings)
+
+
+@pytest.mark.asyncio
+async def test_validate_pre_download_fails_on_task_mismatch():
+    v = ModelValidator()
+    with (
+        patch.object(v, "_check_library", new=AsyncMock(return_value=True)),
+        patch.object(v, "_check_runtime_port", new=AsyncMock(return_value=True)),
+    ):
+        res = await v.validate_pre_download(
+            "parakeet-embed-bad",
+            yaml_content="backend: parakeet-cpp\n",
+            gallery_meta={"task": "embedding"},
+        )
+    assert res.valid is False
+    assert any("not supported" in err for err in res.errors)
+
+
+@pytest.mark.asyncio
+async def test_validate_post_install_checks_disk_files(tmp_path: Path):
+    v = ModelValidator()
+    model_id = "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b"
+    sub = tmp_path / "parakeet-cpp"
+    sub.mkdir()
+    gguf = sub / "nemotron-3.5-asr-streaming-0.6b-f16.gguf"
+    gguf.write_bytes(b"GGUF")
+
+    yaml_path = tmp_path / f"{model_id}.yaml"
+    yaml_path.write_text(
+        "name: parakeet-cpp-nemotron-3.5-asr-streaming-0.6b\n"
+        "backend: parakeet-cpp\n"
+        "parameters:\n"
+        "  model: parakeet-cpp/nemotron-3.5-asr-streaming-0.6b-f16.gguf\n",
+        encoding="utf-8",
+    )
+
+    with (
+        patch.object(v, "_check_library", new=AsyncMock(return_value=True)),
+        patch.object(v, "_check_runtime_port", new=AsyncMock(return_value=True)),
+    ):
+        ok_res = await v.validate_post_install(model_id, models_dir=str(tmp_path))
+        assert ok_res.valid is True
+        assert ok_res.recommended_runtime == "native_bridge"
+
+        # Now delete the GGUF file -> post-install must fail
+        gguf.unlink()
+        bad_res = await v.validate_post_install(model_id, models_dir=str(tmp_path))
+        assert bad_res.valid is False
+        assert any("No model files" in err for err in bad_res.errors)
+
+        all_res = await v.validate_all_models(models_dir=str(tmp_path))
+        assert len(all_res) == 1
+        assert all_res[0].model_id == model_id
+
+
+def test_validate_endpoints():
+    from app.core.security import ApiKeyRecord, require_admin_key
+    from app.main import app
+    from app.services.model_validator import ValidationResult, model_validator
+
+    fake_admin = ApiKeyRecord(
+        id="admin-test",
+        name="admin",
+        role="admin",
+        scopes=["admin", "stt", "llm", "tts"],
+        rpm_limit=100,
+        max_concurrent=10,
+        monthly_token_quota=0,
+        monthly_audio_seconds_quota=0,
+        allowed_models=["*"],
+        profile_id=None,
+        created_at=0.0,
+    )
+    app.dependency_overrides[require_admin_key] = lambda: fake_admin
+    try:
+        client = TestClient(app)
+        fake_post = ValidationResult(
+            valid=True,
+            phase="post_install",
+            model_id="parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            backend="parakeet-cpp",
+            task="stt",
+            checks=[{"name": "yaml_exists", "passed": True, "detail": "ok"}],
+            recommended_runtime="native_bridge",
+        )
+        fake_pre = ValidationResult(
+            valid=True,
+            phase="pre_download",
+            model_id="parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            backend="parakeet-cpp",
+            task="stt",
+            checks=[{"name": "task_compatibility", "passed": True, "detail": "ok"}],
+            recommended_runtime="native_bridge",
+        )
+        with (
+            patch.object(
+                model_validator,
+                "validate_post_install",
+                new=AsyncMock(return_value=fake_post),
+            ),
+            patch.object(
+                model_validator,
+                "validate_pre_download",
+                new=AsyncMock(return_value=fake_pre),
+            ),
+        ):
+            r1 = client.get("/v1/models/parakeet-cpp-nemotron-3.5-asr-streaming-0.6b/validate")
+            assert r1.status_code == 200
+            assert r1.json()["recommended_runtime"] == "native_bridge"
+
+            r2 = client.post(
+                "/v1/gallery/validate-before-install",
+                json={"model_id": "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b"},
+            )
+            assert r2.status_code == 200
+            assert r2.json()["valid"] is True
+    finally:
+        app.dependency_overrides.pop(require_admin_key, None)
