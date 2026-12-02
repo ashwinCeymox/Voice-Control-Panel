@@ -25,6 +25,7 @@ interface STTModelItem {
   streaming_backend?: string | null;
   transports?: string[];
   provider?: string;
+  backend?: string | null;
   available?: boolean;
   unavailable_reason?: string;
   installed?: boolean;
@@ -101,6 +102,7 @@ export const STTPlayground: React.FC = () => {
           streaming_backend: uiSpec.streamingBackend,
           transports: m.transports || [],
           provider: m.engine,
+          backend: m.backend || m.runtime || null,
           available: m.available !== false,
           unavailable_reason: m.unavailable_reason,
           installed: m.installed !== false,
@@ -713,9 +715,30 @@ export const STTPlayground: React.FC = () => {
               }
               const renderOption = (m: STTModelItem, forceMode?: 'streaming' | 'batch') => {
                 const uiSpec = resolveSttStreamingUi(m, forceMode);
+                const idLow = m.id.toLowerCase();
+                const isCtc = idLow.includes('_ctc') || idLow.includes('-ctc') || idLow.includes('ctc_');
+                const runtimeLabel =
+                  uiSpec.streamingBackend === 'sherpa' || idLow.includes('sherpa')
+                    ? 'sherpa-onnx'
+                    : uiSpec.streamingBackend === 'parakeet_native' || idLow.includes('parakeet')
+                    ? 'parakeet-cpp'
+                    : m.backend || null;
+                const displayName = m.name !== m.id ? `${m.name} (${m.id})` : m.id;
+                const prefix =
+                  forceMode !== 'batch' && uiSpec.isNative && runtimeLabel
+                    ? `Live (native · ${runtimeLabel}) · `
+                    : uiSpec.labelPrefix;
+                const suffix =
+                  forceMode === 'batch'
+                    ? isCtc
+                      ? ' (batch, CTC)'
+                      : runtimeLabel
+                      ? ` (${runtimeLabel})`
+                      : ''
+                    : '';
                 return (
                   <option key={m.id} value={m.id}>
-                    {uiSpec.labelPrefix}{m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+                    {prefix}{displayName}{suffix}
                   </option>
                 );
               };

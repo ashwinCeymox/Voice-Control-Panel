@@ -43,12 +43,31 @@ def _find_parakeet_yaml_config(model_id: str) -> Optional[str]:
     return None
 
 
+def is_ctc_decoder_model(model_id: Optional[str], yaml_text: Optional[str] = None) -> bool:
+    """Return True if the model uses a CTC decoder (unsupported by libparakeet.so streaming)."""
+    low = (model_id or "").strip().lower()
+    if any(tok in low for tok in ("_ctc", "-ctc", "ctc_")):
+        return True
+    if yaml_text:
+        for line in yaml_text.splitlines():
+            stripped = line.strip().lower()
+            if any(
+                stripped.startswith(k)
+                for k in ("decoder:", "decoder_type:", "architecture:", "model_type:")
+            ):
+                val = stripped.split(":", 1)[1].strip().strip('"').strip("'")
+                if "ctc" in val:
+                    return True
+    return False
+
+
 def is_native_parakeet_eligible(model_id: Optional[str]) -> bool:
     """Determine if a model is eligible for native :8089 parakeet.cpp streaming.
 
     Uses the same `resolve_streaming_model_gguf` resolver as the :8089 bridge
     daemon when a LocalAI YAML exists, so eligibility never diverges from what
     `calibrate.py` and `services/streaming_bridge/server.py` can load.
+    Excludes CTC/tdt_ctc models because `libparakeet.so` only supports TDT streaming.
     Never raises; returns False on any error.
     """
     try:
@@ -60,13 +79,16 @@ def is_native_parakeet_eligible(model_id: Optional[str]) -> bool:
             return False
 
         yaml_txt = _find_parakeet_yaml_config(model_id)
+        if is_ctc_decoder_model(low, yaml_txt):
+            return False
+
         if yaml_txt is not None:
             from services.streaming_bridge.model_resolver import resolve_streaming_model_gguf
 
             return resolve_streaming_model_gguf(str(model_id).strip()) is not None
 
         return "parakeet-cpp" in low and any(
-            k in low for k in ("eou", "realtime", "scene", "nemotron", "ctc", "tdt")
+            k in low for k in ("eou", "realtime", "scene", "nemotron", "tdt")
         )
     except Exception as exc:
         logger.debug("Native parakeet eligibility check failed for %s: %s", model_id, exc)

@@ -25,6 +25,8 @@ BACKEND_REQUIREMENTS: Dict[str, Dict[str, Any]] = {
         "required_files": [".gguf"],
         "supported_tasks": ["stt"],
         "streaming_capable": True,
+        "supported_decoders": ["tdt", "transducer"],
+        "unsupported_decoders": ["ctc"],
         "description": "Parakeet C++ native streaming bridge (port 8089)",
     },
     "sherpa-onnx": {
@@ -105,6 +107,8 @@ class ValidationResult:
     warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
     recommended_runtime: Optional[str] = None
+    decoder_type: Optional[str] = None
+    streaming_eligible: Optional[bool] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -117,6 +121,8 @@ class ValidationResult:
             "warnings": self.warnings,
             "errors": self.errors,
             "recommended_runtime": self.recommended_runtime,
+            "decoder_type": self.decoder_type,
+            "streaming_eligible": self.streaming_eligible,
         }
 
 
@@ -223,6 +229,33 @@ class ModelValidator:
         if any(k in low for k in ("llama", "qwen", "mistral", "gemma", "instruct", "chat")):
             return "llm"
         return "unknown"
+
+    def _detect_decoder_type(
+        self,
+        model_id: str,
+        yaml_data: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """Detect ASR decoder architecture (tdt, ctc, transducer) from YAML or model ID."""
+        yaml_data = yaml_data or {}
+        for key in ("decoder", "decoder_type", "architecture", "model_type"):
+            val = yaml_data.get(key)
+            if isinstance(val, str) and val.strip():
+                v = val.strip().lower()
+                if "ctc" in v:
+                    return "ctc"
+                if "tdt" in v:
+                    return "tdt"
+                if "transducer" in v or "rnnt" in v:
+                    return "transducer"
+
+        low = (model_id or "").lower()
+        if any(tok in low for tok in ("_ctc", "-ctc", "ctc_")):
+            return "ctc"
+        if any(tok in low for tok in ("tdt", "eou", "nemotron", "realtime", "scene")):
+            return "tdt"
+        if "transducer" in low or "rnnt" in low:
+            return "transducer"
+        return None
 
     async def _check_library(self, lib_name: str) -> bool:
         """Check whether a native shared library exists on this host."""
@@ -476,6 +509,33 @@ class ModelValidator:
                         "detail": f"Runtime '{recommended_runtime}' reachable on :{port}",
                     })
 
+        decoder_type: Optional[str] = None
+        streaming_eligible: Optional[bool] = bool(reqs.get("streaming_capable")) if reqs else False
+        if backend == "parakeet-cpp":
+            decoder_type = self._detect_decoder_type(model_id, yaml_data)
+            supported = reqs.get("supported_decoders", []) if reqs else []
+            unsupported = reqs.get("unsupported_decoders", []) if reqs else []
+            if decoder_type in unsupported:
+                streaming_eligible = False
+                recommended_runtime = "localai_batch"
+                msg = (
+                    f"Model uses {decoder_type.upper()} decoder which is not supported for "
+                    "streaming by libparakeet.so. Model will work in batch mode only."
+                )
+                warnings.append(msg)
+                checks.append({"name": "decoder_architecture", "passed": False, "detail": msg})
+            elif decoder_type and decoder_type not in supported:
+                msg = f"Unknown decoder type '{decoder_type}'. Streaming may not work."
+                warnings.append(msg)
+                checks.append({"name": "decoder_architecture", "passed": False, "detail": msg})
+            elif decoder_type:
+                streaming_eligible = True
+                checks.append({
+                    "name": "decoder_architecture",
+                    "passed": True,
+                    "detail": f"Decoder '{decoder_type}' supported for native streaming",
+                })
+
         return ValidationResult(
             valid=len(errors) == 0,
             phase="post_install",
@@ -486,6 +546,8 @@ class ModelValidator:
             warnings=warnings,
             errors=errors,
             recommended_runtime=recommended_runtime,
+            decoder_type=decoder_type,
+            streaming_eligible=streaming_eligible,
         )
 
     async def validate_all_models(

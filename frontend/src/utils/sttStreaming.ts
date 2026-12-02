@@ -14,16 +14,18 @@ export function resolveSttStreamingUi(model: any, selectedMode?: string): Stream
   const idLower = (model?.id || '').toLowerCase();
   const transports: string[] = Array.isArray(model?.transports) ? model.transports : [];
   const backend: string | null = model?.streaming_backend || null;
+  const isCtc = idLower.includes('_ctc') || idLower.includes('-ctc') || idLower.includes('ctc_');
 
   const isNative =
-    model?.streaming_mode === 'native' ||
-    model?.engine === 'streaming-stt' ||
-    model?.provider === 'stream-stt' ||
-    model?.provider === 'streaming-stt' ||
-    idLower.includes('sherpa') ||
-    transports.includes('ws_stream_native');
+    !isCtc &&
+    (model?.streaming_mode === 'native' ||
+      model?.engine === 'streaming-stt' ||
+      model?.provider === 'stream-stt' ||
+      model?.provider === 'streaming-stt' ||
+      idLower.includes('sherpa') ||
+      transports.includes('ws_stream_native'));
 
-  const isStreamingKind = selectedMode === 'streaming' || model?.kind === 'streaming';
+  const isStreamingKind = selectedMode ? selectedMode === 'streaming' : model?.kind === 'streaming';
   const isStreamingDisabled = Boolean(
     model &&
       (model.available === false || (isStreamingKind && !isNative))

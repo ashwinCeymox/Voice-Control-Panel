@@ -876,10 +876,10 @@ export const AgentsPage: React.FC = () => {
                               : 'Model file not downloaded';
                           }
                           const backendTag = m.backend || (uiSpec.streamingBackend === 'sherpa' ? 'sherpa-onnx' : uiSpec.streamingBackend === 'parakeet_native' ? 'parakeet-cpp' : null);
-                          const prefix = uiSpec.isNative && backendTag
+                          const prefix = forceStreamingMode !== 'batch' && uiSpec.isNative && backendTag
                             ? `Live (native · ${backendTag}) • `
                             : uiSpec.labelPrefix;
-                          const suffix = !uiSpec.isNative && backendTag ? ` (${backendTag})` : '';
+                          const suffix = (forceStreamingMode === 'batch' || !uiSpec.isNative) && backendTag ? ` (${backendTag})` : '';
                           return (
                             <option key={m.id} value={m.id} disabled={uiSpec.isStreamingDisabled} title={optionTitle}>
                               {prefix}{m.name !== m.id ? `${m.name} (${m.id})` : m.id}{suffix}{reasonText}

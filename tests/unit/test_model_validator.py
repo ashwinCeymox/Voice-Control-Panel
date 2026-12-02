@@ -434,3 +434,114 @@ def test_gallery_install_rejects_pre_download_failure():
             assert "libparakeet.so" in str(resp.json())
     finally:
         app.dependency_overrides.pop(require_admin_key, None)
+
+
+@pytest.mark.asyncio
+async def test_ctc_model_not_streaming_eligible(tmp_path: Path):
+    from app.services.streaming_bridge_client import (
+        is_ctc_decoder_model,
+        is_native_parakeet_eligible,
+        resolve_stt_streaming_metadata,
+    )
+
+    for ctc_id in (
+        "parakeet-cpp-tdt_ctc-110m",
+        "parakeet-cpp-tdt_ctc-1.1b",
+        "parakeet-tdt_ctc-110m-crispasr",
+    ):
+        assert is_ctc_decoder_model(ctc_id) is True
+        assert is_native_parakeet_eligible(ctc_id) is False
+        meta = resolve_stt_streaming_metadata(ctc_id)
+        assert meta["streaming_mode"] == "none"
+        assert meta["transports"] == ["batch_http"]
+
+    # Post-install validator flags CTC decoder as batch-only warning
+    v = ModelValidator()
+    model_id = "parakeet-cpp-tdt_ctc-110m"
+    sub = tmp_path / "parakeet-cpp"
+    sub.mkdir()
+    (sub / "tdt_ctc-110m.gguf").write_bytes(b"GGUF")
+    (tmp_path / f"{model_id}.yaml").write_text(
+        f"name: {model_id}\nbackend: parakeet-cpp\nparameters:\n  model: parakeet-cpp/tdt_ctc-110m.gguf\n",
+        encoding="utf-8",
+    )
+    with (
+        patch.object(v, "_check_library", new=AsyncMock(return_value=True)),
+        patch.object(v, "_check_runtime_port", new=AsyncMock(return_value=True)),
+    ):
+        res = await v.validate_post_install(model_id, models_dir=str(tmp_path))
+    assert res.valid is True
+    assert res.decoder_type == "ctc"
+    assert res.streaming_eligible is False
+    assert res.recommended_runtime == "localai_batch"
+    assert any("CTC" in w for w in res.warnings)
+
+
+@pytest.mark.asyncio
+async def test_tdt_model_streaming_eligible(tmp_path: Path):
+    from app.services.streaming_bridge_client import (
+        is_ctc_decoder_model,
+        is_native_parakeet_eligible,
+    )
+
+    for tdt_id in (
+        "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+        "parakeet-cpp-tdt-0.6b-v3-silero-vad",
+    ):
+        assert is_ctc_decoder_model(tdt_id) is False
+        assert is_native_parakeet_eligible(tdt_id) is True
+
+    v = ModelValidator()
+    model_id = "parakeet-cpp-tdt-0.6b-v3-silero-vad"
+    sub = tmp_path / "parakeet-cpp"
+    sub.mkdir()
+    (sub / "tdt-0.6b-v3.gguf").write_bytes(b"GGUF")
+    (tmp_path / f"{model_id}.yaml").write_text(
+        f"name: {model_id}\nbackend: parakeet-cpp\nparameters:\n  model: parakeet-cpp/tdt-0.6b-v3.gguf\n",
+        encoding="utf-8",
+    )
+    with (
+        patch.object(v, "_check_library", new=AsyncMock(return_value=True)),
+        patch.object(v, "_check_runtime_port", new=AsyncMock(return_value=True)),
+    ):
+        res = await v.validate_post_install(model_id, models_dir=str(tmp_path))
+    assert res.valid is True
+    assert res.decoder_type == "tdt"
+    assert res.streaming_eligible is True
+    assert res.recommended_runtime == "native_bridge"
+
+
+@pytest.mark.asyncio
+async def test_crispasr_model_classified_as_batch_with_runtime(tmp_path: Path):
+    from unittest.mock import MagicMock
+    from app.services.model_registry import ModelRegistryService
+    from app.core.config import settings
+
+    (tmp_path / "parakeet-tdt_ctc-110m-crispasr.yaml").write_text(
+        "name: parakeet-tdt_ctc-110m-crispasr\nparameters:\n  model: parakeet-tdt_ctc-110m-crispasr.gguf\n",
+        encoding="utf-8",
+    )
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {"data": [{"id": "parakeet-tdt_ctc-110m-crispasr"}]}
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.get.return_value = mock_resp
+
+    reg = ModelRegistryService()
+    with (
+        patch.object(settings, "LOCALAI_MODELS_PATH", str(tmp_path)),
+        patch("app.services.model_registry.httpx.AsyncClient", return_value=mock_client),
+        patch("app.api.gallery.detect_model_install_status", return_value="installed"),
+    ):
+        models = await reg.scan_localai_models()
+
+    assert len(models) == 1
+    m = models[0]
+    assert m["id"] == "parakeet-tdt_ctc-110m-crispasr"
+    assert m["task"] == "stt"
+    assert m["kind"] == "batch"
+    assert m["runtime"] == "parakeet.cpp"
+    assert m["backend"] == "parakeet.cpp"
+    assert m["streaming_mode"] == "none"
