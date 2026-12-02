@@ -853,3 +853,69 @@ def test_resolve_gguf_multi_path_and_diarization_filter(tmp_path, monkeypatch):
     assert is_native_parakeet_eligible("parakeet-cpp-nemotron-3-diarization-speakers") is False
     with pytest.raises(ModelResolutionError):
         resolve_streaming_model_gguf("parakeet-cpp-nemotron-3-diarization-speakers", models_dir=models_dir)
+
+
+@pytest.mark.asyncio
+async def test_model_registry_embedding_guard_and_tightened_stt_keywords(tmp_path, monkeypatch):
+    """Embedding/reranker models classify as 'embedding', not 'stt', even with 'nemotron' in name."""
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.model_registry import model_registry
+    from app.core.config import settings
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "nemo-parakeet-tdt-0.6b.yaml").write_text(
+        "backend: nemo-speech-cpp\nname: nemo-parakeet-tdt-0.6b\nparameters:\n  model: nemo/tdt.nemo\n"
+    )
+    monkeypatch.setattr(settings, "LOCALAI_MODELS_PATH", str(models_dir))
+
+    sample_ids = [
+        "nemotron-3-embed-1b-q4",
+        "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+        "parakeet-cpp-realtime-scene",
+        "nemo-parakeet-tdt-0.6b",
+        "llama-3.2-1b-instruct:q4_k_m",
+        "mxbai-embed-large-v1-q4",
+        "qwen3-vl-reranker-8b",
+        "wemm-embedding-2b",
+    ]
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            if url.endswith("/system"):
+                return FakeResp(200, {"backends": ["parakeet-cpp", "nemo-speech-cpp", "llama-cpp"], "loaded_models": []})
+            if url.endswith("/v1/models/capabilities"):
+                return FakeResp(200, {"data": []})
+            if url.endswith("/v1/models"):
+                return FakeResp(200, {"data": [{"id": mid} for mid in sample_ids]})
+            return FakeResp(404, {})
+
+    import app.services.model_registry as mr_mod
+    monkeypatch.setattr(mr_mod.httpx, "AsyncClient", lambda *a, **kw: FakeClient())
+
+    scanned = await model_registry.scan_localai_models()
+    by_id = {m["id"]: m for m in scanned}
+
+    assert by_id["nemotron-3-embed-1b-q4"]["task"] == "embedding"
+    assert by_id["mxbai-embed-large-v1-q4"]["task"] == "embedding"
+    assert by_id["qwen3-vl-reranker-8b"]["task"] == "embedding"
+    assert by_id["wemm-embedding-2b"]["task"] == "embedding"
+    assert by_id["parakeet-cpp-nemotron-3.5-asr-streaming-0.6b"]["task"] == "stt"
+    assert by_id["parakeet-cpp-realtime-scene"]["task"] == "stt"
+    assert by_id["nemo-parakeet-tdt-0.6b"]["task"] == "stt"
+    assert by_id["nemo-parakeet-tdt-0.6b"]["runtime"] == "nemo-speech-cpp"
+    assert by_id["llama-3.2-1b-instruct:q4_k_m"]["task"] == "llm"

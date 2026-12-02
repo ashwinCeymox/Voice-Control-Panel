@@ -195,23 +195,53 @@ class ModelRegistryService:
             source = "unknown"
 
             backend = model_backend_map.get(lower_mid) or model_backend_map.get(base_mid.lower())
+            if not backend:
+                # Fall back to YAML backend field if model is not currently loaded in /system
+                models_dir = Path(str(getattr(settings, "LOCALAI_MODELS_PATH", None) or "models"))
+                for yp in (
+                    models_dir / f"{mid}.yaml",
+                    models_dir / f"{mid}.yml",
+                    models_dir / "configs" / f"{mid}.yaml",
+                    models_dir / "configs" / f"{mid}.yml",
+                ):
+                    if yp.is_file():
+                        try:
+                            from services.streaming_bridge.model_resolver import _parse_yaml_mapping
+                            parsed_yaml = _parse_yaml_mapping(yp.read_text(encoding="utf-8", errors="replace"))
+                            yb = str(parsed_yaml.get("backend") or "").strip().lower()
+                            if yb:
+                                backend = yb
+                        except Exception:
+                            pass
+                        break
 
-            if any(c in caps for c in ("chat", "completion")) or any(
+            is_embedding = (
+                any(c in caps for c in ("embedding", "embeddings", "rerank", "reranker"))
+                or any(k in lower_mid for k in ("embed", "bge-", "e5-", "gte-", "rerank", "reranker"))
+            )
+
+            if is_embedding:
+                task = "embedding"
+                runtime = backend or "llama.cpp"
+                source = "metadata" if any(c in caps for c in ("embedding", "embeddings", "rerank")) else "file-inference"
+                confidence = "high"
+            elif any(c in caps for c in ("chat", "completion")) or any(
                 k in lower_mid for k in ("llama", "qwen", "phi", "gemma", "mistral", "deepseek", "instruct", "chat", "llm")
             ):
                 task = "llm"
                 runtime = "llama.cpp"
                 source = "metadata" if any(c in caps for c in ("chat", "completion")) else "file-inference"
                 confidence = "high"
-            elif "transcript" in caps or any(
-                k in lower_mid
-                for k in ("whisper", "parakeet", "asr", "stt", "nemo", "nemotron", "crispasr", "eou")
+            elif (
+                "transcript" in caps
+                or (backend and any(b in backend for b in ("parakeet", "nemo-speech", "sherpa", "whisper")))
+                or any(k in lower_mid for k in ("whisper", "parakeet", "asr", "stt", "crispasr", "eou"))
             ):
                 task = "stt"
-                if (backend and "parakeet" in backend) or any(k in lower_mid for k in ("parakeet", "eou")):
-                    runtime = "parakeet.cpp"
-                elif (backend and "nemo" in backend) or any(k in lower_mid for k in ("nemo", "nemotron")):
+                if backend and "nemo" in backend:
                     runtime = "nemo-speech-cpp"
+                elif (backend and "parakeet" in backend) or any(k in lower_mid for k in ("parakeet", "eou")):
+                    runtime = "parakeet.cpp"
                 elif (backend and ("zipformer" in backend or "sherpa" in backend)) or any(k in lower_mid for k in ("zipformer", "sherpa")):
                     runtime = "sherpa-onnx"
                 else:

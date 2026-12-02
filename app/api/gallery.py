@@ -426,10 +426,14 @@ async def get_installed_models_data() -> Dict[str, List[Dict[str, Any]]]:
                         cat = catalog_match["category"]
                     elif any(
                         k in lower_id
+                        for k in ("embed", "bge-", "e5-", "gte-", "rerank", "reranker")
+                    ):
+                        cat = "embedding"
+                    elif any(
+                        k in lower_id
                         for k in (
                             "whisper",
                             "parakeet",
-                            "nemo",
                             "crispasr",
                             "stt",
                             "asr",
@@ -1087,6 +1091,11 @@ async def _list_gallery_models_impl(
         name_lower = raw_name.lower()
         backend_lower = str(lm.get("backend") or "").lower()
 
+        is_embedding_model = (
+            str(lm.get("category") or "").lower() in ("embedding", "embeddings", "reranker")
+            or any(t in all_labels for t in ("embedding", "embeddings", "rerank", "reranker"))
+            or any(k in name_lower for k in ("embed", "bge-", "e5-", "gte-", "rerank", "reranker"))
+        )
         is_vision_or_vlm = any(
             v in all_labels for v in ("vision", "vlm", "multimodal", "image-to-text", "ocr")
         ) or any(
@@ -1098,18 +1107,27 @@ async def _list_gallery_models_impl(
         is_asr_tagged = any(
             t in all_labels for t in ("stt", "asr", "speech-to-text", "transcription", "transcript", "audio-transcription")
         )
-        is_asr_name = any(
-            k in name_lower for k in ("whisper", "crispasr", "zipformer", "sherpa", "nemotron", "eou", "speech")
-        ) or (
-            ("parakeet" in name_lower or "nemo" in name_lower)
+        is_asr_name = (
+            not is_embedding_model
             and not is_vision_or_vlm
-            and not any(x in name_lower for x in ("chat", "instruct", "coder"))
+            and (
+                any(
+                    k in name_lower
+                    for k in ("whisper", "crispasr", "zipformer", "sherpa", "eou", "asr", "stt")
+                )
+                or (
+                    "parakeet" in name_lower
+                    and not any(x in name_lower for x in ("chat", "instruct", "coder"))
+                )
+            )
         )
-        is_asr_backend = backend_lower in ("whisper", "faster-whisper", "sherpa", "nemo", "nemo-speech-cpp")
+        is_asr_backend = backend_lower in ("whisper", "faster-whisper", "sherpa", "nemo-speech-cpp", "parakeet-cpp")
 
-        # Infer category strictly: exclude vision/VLM and TTS before matching STT
+        # Infer category strictly: exclude embedding, vision/VLM, and TTS before matching STT
         if curated and curated.get("category"):
             cat = curated["category"]
+        elif is_embedding_model:
+            cat = "embedding"
         elif is_vision_or_vlm:
             cat = "llm"
         elif is_tts_model:
@@ -1456,10 +1474,14 @@ async def start_install_job(
         category = catalog_model["category"].lower()
     elif any(
         k in lower_id
+        for k in ("embed", "bge-", "e5-", "gte-", "rerank", "reranker")
+    ):
+        category = "embedding"
+    elif any(
+        k in lower_id
         for k in (
             "whisper",
             "parakeet",
-            "nemo",
             "crispasr",
             "stt",
             "asr",
