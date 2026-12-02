@@ -219,29 +219,46 @@ install_node_and_frontend() {
     fi
 }
 
-# Detect best available parakeet shared library (CUDA 13 > CUDA 12 > CPU > catch-all)
+# Detect best available parakeet shared library (CUDA 13 > CUDA 12 > CPU > Metal > catch-all)
 detect_parakeet_backend() {
     local root="${ROOT_DIR:-$(pwd)}"
-    local candidates=(
-        "${root}/backends/cuda13-parakeet-cpp/lib"
-        "${root}/backends/cuda12-parakeet-cpp/lib"
-        "${root}/backends/cpu-parakeet-cpp/lib"
-    )
+    local lib_name="libparakeet.so"
+    if [ "$(uname -s 2>/dev/null || echo "")" = "Darwin" ]; then
+        lib_name="libparakeet.dylib"
+    fi
 
-    local dir
-    for dir in "${candidates[@]}"; do
-        if [ -f "${dir}/libparakeet.so" ]; then
-            echo "${dir}/libparakeet.so"
+    local search_bases=("${root}/backends")
+    if [ -d "${root}/../LocalAI/backends" ]; then
+        search_bases+=("${root}/../LocalAI/backends")
+    fi
+    if [ -n "${LOCALAI_BACKENDS_PATH:-}" ] && [ -d "${LOCALAI_BACKENDS_PATH}" ]; then
+        search_bases+=("${LOCALAI_BACKENDS_PATH}")
+    fi
+
+    local base
+    for base in "${search_bases[@]}"; do
+        [ -d "${base}" ] || continue
+        local candidates=(
+            "${base}/cuda13-parakeet-cpp/lib"
+            "${base}/cuda12-parakeet-cpp/lib"
+            "${base}/metal-parakeet-cpp/lib"
+            "${base}/cpu-parakeet-cpp/lib"
+        )
+        local dir
+        for dir in "${candidates[@]}"; do
+            if [ -f "${dir}/${lib_name}" ] || [ -L "${dir}/${lib_name}" ]; then
+                echo "${dir}/${lib_name}"
+                return 0
+            fi
+        done
+
+        local found
+        found="$(find -L "${base}" -name "${lib_name}" \( -type f -o -type l \) 2>/dev/null | head -n 1 || true)"
+        if [ -n "${found}" ]; then
+            echo "${found}"
             return 0
         fi
     done
-
-    local found
-    found="$(find "${root}/backends" -name "libparakeet.so" -type f 2>/dev/null | head -n 1 || true)"
-    if [ -n "${found}" ]; then
-        echo "${found}"
-        return 0
-    fi
 
     return 1
 }
