@@ -118,11 +118,9 @@ class ModelRegistryService:
         models: List[Dict[str, Any]] = []
         capabilities_map: Dict[str, Any] = {}
         loaded_ids: set = set()
-        headers = (
-            {"Authorization": f"Bearer {settings.LOCALAI_API_KEY}"}
-            if getattr(settings, "LOCALAI_API_KEY", None)
-            else {}
-        )
+        from app.core.config import get_localai_headers
+
+        headers = get_localai_headers()
 
         # 1. Query live loaded processes and installed backends
         installed_backends: set = set()

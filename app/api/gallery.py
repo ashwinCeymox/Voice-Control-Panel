@@ -92,9 +92,9 @@ def detect_model_install_status(
 
 
 def _localai_headers() -> Dict[str, str]:
-    if getattr(settings, "LOCALAI_API_KEY", None):
-        return {"Authorization": f"Bearer {settings.LOCALAI_API_KEY}"}
-    return {}
+    from app.core.config import get_localai_headers
+
+    return get_localai_headers()
 
 
 # Curated Gallery Models catalog vetted for local and cloud voice agents

@@ -265,3 +265,17 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def get_localai_headers() -> dict[str, str]:
+    """Return Authorization headers for gateway -> LocalAI requests.
+
+    Uses LOCALAI_API_KEY when configured, falling back to ADMIN_API_KEY
+    so outbound LocalAI calls stay authenticated with the shared service key.
+    """
+    key = getattr(settings, "LOCALAI_API_KEY", None) or getattr(
+        settings, "ADMIN_API_KEY", None
+    )
+    if key and str(key).strip():
+        return {"Authorization": f"Bearer {str(key).strip()}"}
+    return {}
