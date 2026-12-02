@@ -25,10 +25,12 @@ class ClassificationOverrideRequest(BaseModel):
 
 @router.get("/models", response_model=ModelListResponse)
 async def list_models(
-    task: Optional[str] = Query(None, description="Filter by task: llm, stt, tts, vad"),
+    task: Optional[str] = Query(None, description="Filter by task: llm, stt, tts, vad, embedding"),
     kind: Optional[str] = Query(None, description="Filter by kind: batch, streaming"),
     installed: Optional[bool] = Query(None, description="Filter by installed status"),
     available: Optional[bool] = Query(None, description="Filter by availability"),
+    backend: Optional[str] = Query(None, description="Filter by backend engine (e.g. parakeet-cpp, sherpa-onnx, whisper, nemo-speech-cpp)"),
+    streaming_mode: Optional[str] = Query(None, description="Filter by streaming_mode: native, none"),
     user: str = Depends(require_api_key),
 ):
     """List registered models with optional capability filtering."""
@@ -38,6 +40,8 @@ async def list_models(
             kind=kind,
             installed=installed,
             available=available,
+            backend=backend,
+            streaming_mode=streaming_mode,
             include_unclassified=False,
         )
 
@@ -52,6 +56,7 @@ async def list_models(
                 kind=m.get("kind"),
                 engine=m.get("engine"),
                 runtime=m.get("runtime"),
+                backend=m.get("backend") or m.get("runtime"),
                 available=m.get("available", True),
                 unavailable_reason=m.get("unavailable_reason"),
                 installed=m.get("installed", True),

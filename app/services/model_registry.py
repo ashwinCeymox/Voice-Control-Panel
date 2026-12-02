@@ -341,6 +341,7 @@ class ModelRegistryService:
                     "kind": kind,
                     "engine": "localai",
                     "runtime": runtime,
+                    "backend": backend or runtime,
                     "params": "Unknown",
                     "languages": ["en"],
                     "size_mb": 500,
@@ -510,6 +511,8 @@ class ModelRegistryService:
         kind: Optional[str] = None,
         installed: Optional[bool] = None,
         available: Optional[bool] = None,
+        backend: Optional[str] = None,
+        streaming_mode: Optional[str] = None,
         include_unclassified: bool = False,
     ) -> List[Dict[str, Any]]:
         """Return registered models with filtering applied."""
@@ -610,6 +613,24 @@ class ModelRegistryService:
                 continue
             if available is not None and m.get("available") != available:
                 continue
+            if backend:
+                want_b = backend.strip().lower().replace(".", "-")
+                cand_fields = [
+                    str(m.get("backend") or ""),
+                    str(m.get("runtime") or ""),
+                    str(m.get("streaming_backend") or ""),
+                    str(m.get("engine") or ""),
+                ]
+                if not any(
+                    want_b == c.strip().lower().replace(".", "-")
+                    or want_b in c.strip().lower().replace(".", "-")
+                    for c in cand_fields
+                    if c
+                ):
+                    continue
+            if streaming_mode:
+                if (m.get("streaming_mode") or "none").lower() != streaming_mode.strip().lower():
+                    continue
             filtered.append(m)
 
         return filtered

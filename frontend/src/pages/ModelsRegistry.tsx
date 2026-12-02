@@ -18,6 +18,8 @@ import { resolveSttStreamingUi } from '../utils/sttStreaming';
 export const ModelsRegistry: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'explore' | 'installed'>('explore');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [backendFilter, setBackendFilter] = useState<string>('all');
+  const [nativeOnly, setNativeOnly] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [models, setModels] = useState<GalleryModel[]>([]);
   const [resources, setResources] = useState<SystemResources | null>(null);
@@ -240,6 +242,14 @@ export const ModelsRegistry: React.FC = () => {
     if (activeTab === 'installed' && !m.installed) return false;
     if (categoryFilter === 'stt-streaming' && (m.category !== 'stt' || m.kind !== 'streaming')) return false;
     if (categoryFilter === 'stt-batch' && (m.category !== 'stt' || m.kind === 'streaming')) return false;
+    if (backendFilter !== 'all') {
+      const b = (m.backend || m.provider || m.id || '').toLowerCase().replace(/\./g, '-');
+      if (!b.includes(backendFilter)) return false;
+    }
+    if (nativeOnly) {
+      const uiSpec = resolveSttStreamingUi(m);
+      if (!uiSpec.isNative) return false;
+    }
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
       return (
@@ -253,7 +263,7 @@ export const ModelsRegistry: React.FC = () => {
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [categoryFilter, searchQuery, activeTab]);
+  }, [categoryFilter, backendFilter, nativeOnly, searchQuery, activeTab]);
 
   const totalPages = Math.max(1, Math.ceil(filteredModels.length / PAGE_SIZE));
   const paginatedModels = filteredModels.slice(
@@ -390,10 +400,10 @@ export const ModelsRegistry: React.FC = () => {
           )}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           {/* Category Filter */}
           <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg p-1 text-xs">
-            {['all', 'llm', 'stt', 'tts'].map((cat) => (
+            {['all', 'llm', 'stt', 'tts', 'embedding'].map((cat) => (
               <button
                 key={cat}
                 onClick={() => setCategoryFilter(cat)}
@@ -406,7 +416,33 @@ export const ModelsRegistry: React.FC = () => {
                 {cat}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => setNativeOnly((v) => !v)}
+              className={`px-2.5 py-1 rounded-md font-medium transition ${
+                nativeOnly
+                  ? 'bg-emerald-600/20 text-emerald-400 border border-emerald-500/30'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="Show only native streaming compatible models"
+            >
+              Native Streaming {nativeOnly ? '✓' : ''}
+            </button>
           </div>
+
+          {/* Backend Filter */}
+          <select
+            value={backendFilter}
+            onChange={(e) => setBackendFilter(e.target.value)}
+            aria-label="Backend filter"
+            className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+          >
+            <option value="all">Backend: All</option>
+            <option value="parakeet-cpp">parakeet-cpp</option>
+            <option value="sherpa-onnx">sherpa-onnx</option>
+            <option value="whisper">whisper</option>
+            <option value="nemo-speech-cpp">nemo-speech-cpp</option>
+          </select>
 
           {/* Search Box */}
           <div className="relative">

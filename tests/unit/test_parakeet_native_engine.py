@@ -947,3 +947,79 @@ def test_family_aware_calibration_admits_parakeet_cpp_siblings(tmp_path, monkeyp
 
     ok_nemo, _, _ = cal.is_host_calibrated_and_passing("nemo-parakeet-tdt-0.6b")
     assert ok_nemo is False
+
+
+def test_models_filter_by_backend_and_streaming_mode(monkeypatch):
+    """GET /v1/models supports ?backend= and ?streaming_mode= combined with ?task=."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.core.config import settings
+    from app.services.model_registry import model_registry
+
+    sample = [
+        {
+            "id": "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            "display_name": "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            "task": "stt",
+            "kind": "streaming",
+            "engine": "localai",
+            "runtime": "parakeet.cpp",
+            "backend": "parakeet-cpp",
+            "streaming_mode": "native",
+            "streaming_backend": "parakeet_native",
+            "transports": ["batch_http", "ws_stream_native"],
+            "installed": True,
+            "available": True,
+        },
+        {
+            "id": "nemo-parakeet-tdt-0.6b",
+            "display_name": "nemo-parakeet-tdt-0.6b",
+            "task": "stt",
+            "kind": "batch",
+            "engine": "localai",
+            "runtime": "nemo-speech-cpp",
+            "backend": "nemo-speech-cpp",
+            "streaming_mode": "none",
+            "streaming_backend": None,
+            "transports": ["batch_http"],
+            "installed": True,
+            "available": True,
+        },
+        {
+            "id": "sherpa-onnx-streaming-zipformer-en-20M",
+            "display_name": "Sherpa Zipformer",
+            "task": "stt",
+            "kind": "streaming",
+            "engine": "streaming-stt",
+            "runtime": "sherpa-onnx",
+            "backend": "sherpa-onnx",
+            "streaming_mode": "native",
+            "streaming_backend": "sherpa",
+            "transports": ["ws_stream_native"],
+            "installed": True,
+            "available": True,
+        },
+    ]
+
+    model_registry.invalidate_cache()
+    monkeypatch.setattr(model_registry, "scan_localai_models", lambda: __import__("asyncio").sleep(0, result=[sample[0], sample[1]]))
+    monkeypatch.setattr(model_registry, "scan_streaming_stt_models", lambda: __import__("asyncio").sleep(0, result=[sample[2]]))
+    monkeypatch.setattr(model_registry, "scan_local_tts_models", lambda: __import__("asyncio").sleep(0, result=[]))
+
+    headers = {"Authorization": f"Bearer {settings.ADMIN_API_KEY}"}
+    with TestClient(app) as client:
+        r_par = client.get("/v1/models?backend=parakeet-cpp", headers=headers)
+        assert r_par.status_code == 200
+        assert [m["id"] for m in r_par.json()["data"]] == ["parakeet-cpp-nemotron-3.5-asr-streaming-0.6b"]
+        assert r_par.json()["data"][0]["backend"] == "parakeet-cpp"
+
+        r_nat = client.get("/v1/models?streaming_mode=native", headers=headers)
+        assert r_nat.status_code == 200
+        assert {m["id"] for m in r_nat.json()["data"]} == {
+            "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            "sherpa-onnx-streaming-zipformer-en-20M",
+        }
+
+        r_comb = client.get("/v1/models?task=stt&streaming_mode=native", headers=headers)
+        assert r_comb.status_code == 200
+        assert all(m["task"] == "stt" and m["streaming_mode"] == "native" for m in r_comb.json()["data"])

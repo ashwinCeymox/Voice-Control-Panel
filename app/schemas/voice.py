@@ -33,6 +33,7 @@ class ModelInfo(BaseModel):
     kind: Optional[str] = None
     engine: Optional[str] = None
     runtime: Optional[str] = None
+    backend: Optional[str] = None
     available: Optional[bool] = True
     unavailable_reason: Optional[str] = None
     installed: Optional[bool] = True

@@ -238,7 +238,8 @@ export interface GalleryModel {
   name: string;
   description: string;
   provider: string;        // e.g. "localai" | "local-tts"
-  category: 'llm' | 'stt' | 'tts';
+  backend?: string | null;
+  category: 'llm' | 'stt' | 'tts' | 'embedding';
   kind?: 'batch' | 'streaming';
   streaming_mode?: 'native' | 'none';
   streaming_backend?: 'sherpa' | 'parakeet_native' | null;

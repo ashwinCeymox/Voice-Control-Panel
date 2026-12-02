@@ -1010,9 +1010,11 @@ async def fetch_localai_available_models(
 
 @router.get("/v1/gallery/models")
 async def list_gallery_models(
-    category: Optional[str] = Query(None, description="stt, llm, tts, or all"),
+    category: Optional[str] = Query(None, description="stt, llm, tts, embedding, or all"),
     fits_only: bool = Query(False),
     q: Optional[str] = Query(None),
+    backend: Optional[str] = Query(None, description="Filter by backend engine (e.g. parakeet-cpp, sherpa-onnx, whisper, nemo-speech-cpp)"),
+    streaming_compatible: Optional[bool] = Query(None, description="Only return native-streaming-compatible models"),
     refresh: bool = Query(False, description="Force re-fetch from LocalAI /models/available"),
     user: str = Depends(require_api_key),
 ):
@@ -1021,6 +1023,8 @@ async def list_gallery_models(
             category=category,
             fits_only=fits_only,
             q=q,
+            backend=backend,
+            streaming_compatible=streaming_compatible,
             refresh=refresh,
         )
     except HTTPException:
@@ -1037,6 +1041,8 @@ async def _list_gallery_models_impl(
     category: Optional[str] = None,
     fits_only: bool = False,
     q: Optional[str] = None,
+    backend: Optional[str] = None,
+    streaming_compatible: Optional[bool] = None,
     refresh: bool = False,
 ):
     mem = get_mac_memory_info()
@@ -1289,12 +1295,27 @@ async def _list_gallery_models_impl(
                         "streaming_backend": None,
                     }
 
+        inferred_backend = backend_lower or (
+            "sherpa-onnx"
+            if (curated and curated.get("provider") == "stream-stt") or any(k in name_lower for k in ("sherpa", "zipformer"))
+            else "parakeet-cpp"
+            if "parakeet-cpp" in name_lower
+            else "nemo-speech-cpp"
+            if "nemo" in name_lower
+            else "whisper"
+            if "whisper" in name_lower
+            else "local-tts"
+            if cat == "tts"
+            else "llama-cpp"
+        )
+
         results.append(
             {
                 "id": raw_name,
                 "name": disp_name,
                 "category": cat,
                 "kind": model_kind,
+                "backend": inferred_backend,
                 **streaming_meta,
                 "provider": curated.get("provider", "localai")
                 if curated
@@ -1447,6 +1468,24 @@ async def _list_gallery_models_impl(
         r for r in results
         if r.get("category") != "tts" or "kokoro" in r.get("id", "").lower()
     ]
+
+    if backend:
+        want_b = backend.strip().lower().replace(".", "-")
+        results = [
+            r for r in results
+            if want_b in str(r.get("backend") or r.get("provider") or "").lower().replace(".", "-")
+            or want_b in str(r.get("id") or "").lower()
+        ]
+
+    if streaming_compatible is True:
+        results = [
+            r for r in results
+            if (
+                r.get("streaming_mode") == "native"
+                or "ws_stream_native" in (r.get("transports") or [])
+                or any(b in str(r.get("backend") or "").lower() for b in ("parakeet-cpp", "sherpa"))
+            )
+        ]
 
     results.sort(key=sort_key, reverse=True)
     return {"models": results}

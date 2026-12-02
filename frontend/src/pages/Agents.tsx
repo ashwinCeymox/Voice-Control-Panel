@@ -67,6 +67,7 @@ export const AgentsPage: React.FC = () => {
       streaming_backend?: string | null;
       transports?: string[];
       provider?: string;
+      backend?: string | null;
       available?: boolean;
       unavailable_reason?: string;
     }>;
@@ -183,6 +184,7 @@ export const AgentsPage: React.FC = () => {
                   streaming_backend: uiSpec.streamingBackend,
                   transports: m.transports || [],
                   provider: m.provider,
+                  backend: m.backend || m.runtime || null,
                   available: m.available !== false,
                   unavailable_reason: m.unavailable_reason,
                 };
@@ -873,9 +875,14 @@ export const AgentsPage: React.FC = () => {
                               ? 'GPU calibration not passed or model file not downloaded'
                               : 'Model file not downloaded';
                           }
+                          const backendTag = m.backend || (uiSpec.streamingBackend === 'sherpa' ? 'sherpa-onnx' : uiSpec.streamingBackend === 'parakeet_native' ? 'parakeet-cpp' : null);
+                          const prefix = uiSpec.isNative && backendTag
+                            ? `Live (native · ${backendTag}) • `
+                            : uiSpec.labelPrefix;
+                          const suffix = !uiSpec.isNative && backendTag ? ` (${backendTag})` : '';
                           return (
                             <option key={m.id} value={m.id} disabled={uiSpec.isStreamingDisabled} title={optionTitle}>
-                              {uiSpec.labelPrefix}{m.name !== m.id ? `${m.name} (${m.id})` : m.id}{reasonText}
+                              {prefix}{m.name !== m.id ? `${m.name} (${m.id})` : m.id}{suffix}{reasonText}
                             </option>
                           );
                         };
