@@ -203,27 +203,73 @@ def evaluate_paused_pass_rule(
     return passed, admitted, reason
 
 
+def _get_model_family(model_id: str) -> Optional[str]:
+    """Determine backend family from model ID or its LocalAI YAML config."""
+    low = (model_id or "").strip().lower()
+    if not low:
+        return None
+    if "parakeet-cpp" in low:
+        return "parakeet-cpp"
+    if "parakeet" in low:
+        models_dir = Path(str(getattr(settings, "LOCALAI_MODELS_PATH", None) or "models"))
+        for yaml_path in (
+            models_dir / f"{model_id}.yaml",
+            models_dir / f"{model_id}.yml",
+            models_dir / "configs" / f"{model_id}.yaml",
+            models_dir / "configs" / f"{model_id}.yml",
+        ):
+            if yaml_path.is_file():
+                try:
+                    from services.streaming_bridge.model_resolver import _parse_yaml_mapping
+                    parsed = _parse_yaml_mapping(yaml_path.read_text(encoding="utf-8", errors="replace"))
+                    backend = str(parsed.get("backend") or "").strip().lower()
+                    if "nemo" in backend:
+                        return "nemo-speech-cpp"
+                    if "parakeet" in backend:
+                        return "parakeet-cpp"
+                except Exception:
+                    pass
+                break
+    return None
+
+
 def is_host_calibrated_and_passing(model: str) -> Tuple[bool, str, dict]:
-    """Check if a valid, passing calibration file exists for this host and model."""
+    """Check if a valid, passing calibration file exists for this host and model (or backend family)."""
+    curr_fp = get_host_fingerprint()["fingerprint"]
     calib_file = get_calibration_file_path(model)
-    if not calib_file.exists():
-        return False, f"No calibration file found at {calib_file}. Run scripts/bridge-calibrate.sh --model {model}", {}
+    if calib_file.exists():
+        try:
+            with open(calib_file, "r") as f:
+                data = json.load(f)
 
-    try:
-        with open(calib_file, "r") as f:
-            data = json.load(f)
+            file_fp = data.get("host", {}).get("fingerprint")
+            if curr_fp != file_fp:
+                return False, f"Host fingerprint mismatch (current: {curr_fp}, file: {file_fp})", data
 
-        curr_fp = get_host_fingerprint()["fingerprint"]
-        file_fp = data.get("host", {}).get("fingerprint")
-        if curr_fp != file_fp:
-            return False, f"Host fingerprint mismatch (current: {curr_fp}, file: {file_fp})", data
+            if not data.get("passed", False) or int(data.get("admitted_streams", 0)) <= 0:
+                return False, f"Host calibration failed: {data.get('verdict_reason', 'Thresholds exceeded')}", data
 
-        if not data.get("passed", False) or int(data.get("admitted_streams", 0)) <= 0:
-            return False, f"Host calibration failed: {data.get('verdict_reason', 'Thresholds exceeded')}", data
+            return True, "Calibration passed", data
+        except Exception as e:
+            return False, f"Failed reading calibration file: {e}", {}
 
-        return True, "Calibration passed", data
-    except Exception as e:
-        return False, f"Failed reading calibration file: {e}", {}
+    family = _get_model_family(model)
+    if family and DATA_DIR.is_dir():
+        for cal_path in sorted(DATA_DIR.glob(f"bridge_calibration_{curr_fp}_*.json")):
+            try:
+                data = json.loads(cal_path.read_text(encoding="utf-8"))
+                cal_model = str(data.get("model") or data.get("model_id") or "").strip()
+                if (
+                    _get_model_family(cal_model) == family
+                    and data.get("host", {}).get("fingerprint") == curr_fp
+                    and data.get("passed", False)
+                    and int(data.get("admitted_streams", 0)) > 0
+                ):
+                    return True, f"Family calibration passed (via {cal_model})", data
+            except Exception:
+                continue
+
+    return False, f"No calibration file found at {calib_file}. Run scripts/bridge-calibrate.sh --model {model}", {}
 
 
 _STT_KEYWORDS = ("parakeet", "whisper", "stt", "speech")

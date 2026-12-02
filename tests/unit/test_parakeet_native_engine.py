@@ -919,3 +919,31 @@ async def test_model_registry_embedding_guard_and_tightened_stt_keywords(tmp_pat
     assert by_id["nemo-parakeet-tdt-0.6b"]["task"] == "stt"
     assert by_id["nemo-parakeet-tdt-0.6b"]["runtime"] == "nemo-speech-cpp"
     assert by_id["llama-3.2-1b-instruct:q4_k_m"]["task"] == "llm"
+
+
+def test_family_aware_calibration_admits_parakeet_cpp_siblings(tmp_path, monkeypatch):
+    """Passing calibration for one parakeet-cpp model admits sibling parakeet-cpp models on same host."""
+    import json
+    from services.streaming_bridge import calibrate as cal
+
+    monkeypatch.setattr(cal, "DATA_DIR", tmp_path)
+    fp = cal.get_host_fingerprint()["fingerprint"]
+    cal_file = tmp_path / f"bridge_calibration_{fp}_parakeet-cpp-realtime-scene.json"
+    cal_file.write_text(json.dumps({
+        "model": "parakeet-cpp-realtime-scene",
+        "host": {"fingerprint": fp},
+        "passed": True,
+        "admitted_streams": 1,
+    }))
+
+    for mid in (
+        "parakeet-cpp-realtime-scene",
+        "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+        "parakeet-cpp-realtime_eou_120m-v1",
+        "parakeet-cpp-tdt-0.6b-v2",
+    ):
+        ok, reason, _ = cal.is_host_calibrated_and_passing(mid)
+        assert ok is True, f"Expected {mid} to pass via family calibration, got: {reason}"
+
+    ok_nemo, _, _ = cal.is_host_calibrated_and_passing("nemo-parakeet-tdt-0.6b")
+    assert ok_nemo is False
