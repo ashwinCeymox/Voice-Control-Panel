@@ -20,6 +20,7 @@ import { Agent, Voice } from '../types/api';
 import { VAD_PRESETS } from '../audio/vadController';
 import { fetchWithAuth } from '../api/client';
 import { resolveSttStreamingUi } from '../utils/sttStreaming';
+import { useSTTModels, STTModel } from '../hooks/useSTTModels';
 
 const SYSTEM_PROMPT_PRESETS = [
   {
@@ -57,20 +58,15 @@ export const AgentsPage: React.FC = () => {
   const [customPromptInput, setCustomPromptInput] = useState<string>('');
 
   // Installed models & voices
+  const {
+    streamingModels: sharedStreamingStt,
+    batchModels: sharedBatchStt,
+    allSTTModels: sharedAllStt,
+  } = useSTTModels(false);
+
   const [installedModels, setInstalledModels] = useState<{
     llm: Array<{ id: string; name: string }>;
-    stt: Array<{
-      id: string;
-      name: string;
-      kind?: string;
-      streaming_mode?: 'native' | 'none';
-      streaming_backend?: string | null;
-      transports?: string[];
-      provider?: string;
-      backend?: string | null;
-      available?: boolean;
-      unavailable_reason?: string;
-    }>;
+    stt: STTModel[];
     tts: Array<{ id: string; name: string }>;
   }>({
     llm: [],
@@ -173,20 +169,27 @@ export const AgentsPage: React.FC = () => {
         if (modRes.ok) {
           const modData = await modRes.json();
           const llms = Array.isArray(modData.llm) ? modData.llm.map((m: any) => ({ id: m.id, name: m.name || m.id, kind: m.kind, provider: m.provider })) : [];
-          const stts = Array.isArray(modData.stt)
+          const stts = sharedAllStt.length > 0
+            ? sharedAllStt
+            : Array.isArray(modData.stt)
             ? modData.stt.map((m: any) => {
                 const uiSpec = resolveSttStreamingUi(m);
                 return {
                   id: m.id,
                   name: m.name || m.id,
-                  kind: m.kind,
+                  task: m.task || 'stt',
+                  kind: (m.kind === 'streaming' ? 'streaming' : 'batch') as 'streaming' | 'batch',
                   streaming_mode: uiSpec.streamingMode,
                   streaming_backend: uiSpec.streamingBackend,
                   transports: m.transports || [],
                   provider: m.provider,
                   backend: m.backend || m.runtime || null,
+                  runtime: m.runtime || m.backend || null,
+                  isNative: uiSpec.isNative,
                   available: m.available !== false,
                   unavailable_reason: m.unavailable_reason,
+                  installed: m.installed !== false,
+                  install_status: m.install_status || 'installed',
                 };
               })
             : [];
@@ -886,20 +889,17 @@ export const AgentsPage: React.FC = () => {
                             </option>
                           );
                         };
+                        const primaryList = selectedAgent.stt.kind === 'streaming' ? sharedStreamingStt : sharedBatchStt;
+                        const secondaryList = selectedAgent.stt.kind === 'streaming' ? sharedBatchStt : sharedStreamingStt;
+                        const secondaryMode = selectedAgent.stt.kind === 'streaming' ? 'batch' : 'streaming';
                         return (
                           <>
                             <optgroup label={selectedAgent.stt.kind === 'streaming' ? 'Streaming Models' : 'Batch Models'}>
-                              {installedModels.stt
-                                .filter((m) => (selectedAgent.stt.kind === 'streaming'
-                                  ? m.kind === 'streaming' && resolveSttStreamingUi(m, 'streaming').isNative && m.available !== false
-                                  : m.kind !== 'streaming'))
-                                .map((m) => renderSttOption(m, selectedAgent.stt.kind))}
+                              {primaryList.map((m) => renderSttOption(m, selectedAgent.stt.kind))}
                             </optgroup>
-                            {installedModels.stt.some((m) => (selectedAgent.stt.kind === 'streaming' ? m.kind !== 'streaming' : m.kind === 'streaming')) && (
+                            {secondaryList.length > 0 && (
                               <optgroup label={selectedAgent.stt.kind === 'streaming' ? 'Switch to Batch Models' : 'Switch to Streaming Models'}>
-                                {installedModels.stt
-                                  .filter((m) => (selectedAgent.stt.kind === 'streaming' ? m.kind !== 'streaming' : m.kind === 'streaming'))
-                                  .map((m) => renderSttOption(m))}
+                                {secondaryList.map((m) => renderSttOption(m, secondaryMode))}
                               </optgroup>
                             )}
                           </>

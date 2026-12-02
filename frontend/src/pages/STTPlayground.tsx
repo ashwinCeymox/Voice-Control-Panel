@@ -16,21 +16,9 @@ import { apiClient, getWebSocketUrl } from '../api/client';
 import { float32ToPCM16 } from '../audio/vadController';
 import { AudioResampler, StreamingAudioChunker } from '../audio/resampler';
 import { resolveSttStreamingUi } from '../utils/sttStreaming';
+import { useSTTModels, STTModel } from '../hooks/useSTTModels';
 
-interface STTModelItem {
-  id: string;
-  name: string;
-  kind: 'batch' | 'streaming';
-  streaming_mode?: 'native' | 'none';
-  streaming_backend?: string | null;
-  transports?: string[];
-  provider?: string;
-  backend?: string | null;
-  available?: boolean;
-  unavailable_reason?: string;
-  installed?: boolean;
-  install_status?: string;
-}
+type STTModelItem = STTModel;
 
 export const STTPlayground: React.FC = () => {
   const [mode, setMode] = useState<'batch' | 'streaming'>('streaming');
@@ -39,7 +27,14 @@ export const STTPlayground: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   // Model & Language options
-  const [installedModels, setInstalledModels] = useState<STTModelItem[]>([]);
+  const {
+    streamingModels,
+    batchModels,
+    allSTTModels: installedModels,
+    loading: fetchingModels,
+    refresh: fetchInstalledSTT,
+    setAllSTTModels: setInstalledModels,
+  } = useSTTModels();
   const [selectedModel, setSelectedModel] = useState<string>('');
   const [language, setLanguage] = useState<string>('en'); // Lock default to English
   const [chunkSizeMs, setChunkSizeMs] = useState<number>(560); // 560ms optimal lookahead context
@@ -77,45 +72,6 @@ export const STTPlayground: React.FC = () => {
     runtime?: string;
     fallback?: boolean;
   } | null>(null);
-
-  const [fetchingModels, setFetchingModels] = useState<boolean>(false);
-
-  useEffect(() => {
-    fetchInstalledSTT();
-    const onFocus = () => fetchInstalledSTT();
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, []);
-
-  const fetchInstalledSTT = async () => {
-    try {
-      setFetchingModels(true);
-      const data = await apiClient<any>('/v1/models?task=stt&available=true');
-      const rawList = data.data || data.models || (Array.isArray(data) ? data : []);
-      const sttList: STTModelItem[] = rawList.map((m: any) => {
-        const uiSpec = resolveSttStreamingUi(m);
-        return {
-          id: m.id,
-          name: m.display_name || m.name || m.id,
-          kind: m.kind === 'streaming' ? 'streaming' : 'batch',
-          streaming_mode: uiSpec.streamingMode,
-          streaming_backend: uiSpec.streamingBackend,
-          transports: m.transports || [],
-          provider: m.engine,
-          backend: m.backend || m.runtime || null,
-          available: m.available !== false,
-          unavailable_reason: m.unavailable_reason,
-          installed: m.installed !== false,
-          install_status: m.install_status || 'installed',
-        };
-      });
-      setInstalledModels(sttList);
-    } catch (err) {
-      console.warn('Failed to fetch installed models:', err);
-    } finally {
-      setFetchingModels(false);
-    }
-  };
 
   const handleToggleClassification = async (modelId: string) => {
     if (!modelId) return;
@@ -708,8 +664,8 @@ export const STTPlayground: React.FC = () => {
             className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-sky-500 disabled:opacity-50"
           >
             {(() => {
-              const streamingList = installedModels.filter((m) => isEligibleForMode(m, 'streaming'));
-              const batchList = installedModels.filter((m) => isEligibleForMode(m, 'batch'));
+              const streamingList = streamingModels;
+              const batchList = batchModels;
               if (streamingList.length === 0 && batchList.length === 0) {
                 return <option value="" disabled>No {mode} model installed</option>;
               }
