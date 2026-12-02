@@ -358,7 +358,7 @@ export const STTPlayground: React.FC = () => {
             setLiveTentative('');
             setStreamModelTelemetry({
               modelUsed: data.model_used || data.model,
-              runtime: data.runtime || (data.model?.includes('parakeet') || data.model?.includes('nemo') ? 'localai' : 'sherpa-onnx'),
+              runtime: data.runtime || ((data.model_used || data.model)?.includes('parakeet') ? 'parakeet-cpp' : ((data.model_used || data.model)?.includes('nemo') ? 'localai' : 'sherpa-onnx')),
               fallback: Boolean(data.fallback),
             });
             if (data.fallback) {
@@ -544,7 +544,7 @@ export const STTPlayground: React.FC = () => {
             setLiveTentative('');
             setStreamModelTelemetry({
               modelUsed: data.model_used || data.model,
-              runtime: data.runtime || (data.model?.includes('parakeet') || data.model?.includes('nemo') ? 'localai' : 'sherpa-onnx'),
+              runtime: data.runtime || ((data.model_used || data.model)?.includes('parakeet') ? 'parakeet-cpp' : ((data.model_used || data.model)?.includes('nemo') ? 'localai' : 'sherpa-onnx')),
               fallback: Boolean(data.fallback),
             });
             if (data.fallback) {

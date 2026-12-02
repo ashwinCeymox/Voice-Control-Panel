@@ -237,7 +237,9 @@ async def stream_via_bridge(
         yield {
             "type": "transcript.completed",
             "text": batch_resp.text,
+            "model": batch_resp.model or target_model,
             "model_used": batch_resp.model,
+            "runtime": "localai_batch",
             "duration": batch_resp.duration or round(len(pcm_accumulator) / 32000.0, 2),
             "fallback_used": True,
         }
@@ -396,10 +398,13 @@ def _map_bridge_event(raw_evt: Dict[str, Any], default_model: str) -> Optional[D
             "buffered_chunks": raw_evt.get("buffered_chunks", 0),
         }
     elif etype == "transcript.completed":
+        model_used = raw_evt.get("model_used", default_model)
         out = {
             "type": "transcript.completed",
             "text": raw_evt.get("text", ""),
-            "model_used": raw_evt.get("model_used", default_model),
+            "model": model_used,
+            "model_used": model_used,
+            "runtime": raw_evt.get("runtime", "parakeet-cpp"),
             "duration": raw_evt.get("duration", 0.0),
             "final_degraded": raw_evt.get("final_degraded", False),
         }

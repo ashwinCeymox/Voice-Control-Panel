@@ -1528,6 +1528,27 @@ async def start_install_job(
         catalog_model["name"] if catalog_model else model_id
     )
 
+    # Phase 1: Pre-download lifecycle validation gate
+    if not payload.get("skip_validation"):
+        from app.services.model_validator import model_validator
+
+        pre_val = await model_validator.validate_pre_download(
+            model_id=model_id,
+            yaml_content=payload.get("yaml_content"),
+            gallery_meta=catalog_model or payload,
+        )
+        for warn in pre_val.warnings:
+            logger.warning("Pre-download validation warning for %s: %s", model_id, warn)
+        if not pre_val.valid:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "Pre-download model validation failed",
+                    "errors": pre_val.errors,
+                    "validation": pre_val.to_dict(),
+                },
+            )
+
     # Determine category accurately: payload > catalog > keyword heuristics (never default parakeet/whisper to llm)
     if payload.get("category"):
         category = payload["category"].lower()
@@ -1849,6 +1870,21 @@ async def start_install_job(
 
             from app.services.model_registry import model_registry
             model_registry.invalidate_cache()
+
+            # Phase 2: Post-install validation
+            try:
+                from app.services.model_validator import model_validator
+
+                post_val = await model_validator.validate_post_install(mid)
+                job["validation"] = post_val.to_dict()
+                if not post_val.valid:
+                    logger.warning(
+                        "Post-install validation flagged errors for %s: %s",
+                        mid,
+                        post_val.errors,
+                    )
+            except Exception as val_exc:
+                logger.warning("Post-install validation skipped for %s: %s", mid, val_exc)
 
             if final_state == "incomplete":
                 job["status"] = "incomplete"

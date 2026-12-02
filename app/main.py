@@ -125,6 +125,22 @@ async def lifespan(app: FastAPI):
         await residency_manager.initialize()
     except Exception as e:
         logger.warning("Initial models manifest/residency sync failed: %s", e)
+
+    try:
+        from app.services.model_validator import model_validator
+
+        val_results = await model_validator.validate_all_models()
+        invalid = [r for r in val_results if not r.valid]
+        logger.info(
+            "Startup model lifecycle validation: %d checked, %d valid, %d invalid",
+            len(val_results),
+            len(val_results) - len(invalid),
+            len(invalid),
+        )
+        for r in invalid:
+            logger.warning("Model '%s' failed startup validation: %s", r.model_id, r.errors)
+    except Exception as e:
+        logger.warning("Startup model validation failed: %s", e)
     from app.services.hygiene_manager import hygiene_manager
 
     hygiene_manager.start()

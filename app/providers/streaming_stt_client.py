@@ -192,9 +192,24 @@ class StreamingSTTClient(STTProvider):
                 async for evt in stream_via_bridge(audio_stream, target_model, target_lang, self.timeout):
                     yield evt
                 return
-            async for evt in self._stream_sherpa(audio_stream, target_model, target_lang):
-                yield evt
-            return
+            if streaming_backend == "sherpa" or (
+                not self.is_localai_model(target_model)
+                and "parakeet" not in target_model.lower()
+                and "nemo" not in target_model.lower()
+            ):
+                async for evt in self._stream_sherpa(audio_stream, target_model, target_lang):
+                    yield evt
+                return
+            # Guard: never route parakeet/nemo/localai models into sherpa-onnx
+            if self.is_localai_model(target_model):
+                async for evt in self._stream_localai(audio_stream, target_model, target_lang):
+                    yield evt
+                return
+            raise StreamingModelNotLoadedError(
+                target_model,
+                details=f"Model '{target_model}' cannot be routed to sherpa-onnx (backend={streaming_backend})",
+                status_code=404,
+            )
 
         # 2. Fallback to batch if enabled
         if getattr(settings, "STREAMING_BRIDGE_FALLBACK_TO_BATCH", False) and "batch_http" in transports:
@@ -220,7 +235,9 @@ class StreamingSTTClient(STTProvider):
             yield {
                 "type": "transcript.completed",
                 "text": batch_resp.text,
+                "model": batch_resp.model or target_model,
                 "model_used": batch_resp.model,
+                "runtime": "localai_batch",
                 "duration": batch_resp.duration or round(len(pcm_buffer) / 32000.0, 2),
                 "fallback_used": True,
             }
@@ -504,6 +521,8 @@ class StreamingSTTClient(STTProvider):
                                 if evt.get("type") == "error":
                                     server_error = evt
                                     break
+                                if evt.get("type") in ("transcript.completed", "transcript.final"):
+                                    evt.setdefault("runtime", "sherpa-onnx")
                                 yield evt
 
                     if server_error:
@@ -548,6 +567,8 @@ class StreamingSTTClient(STTProvider):
                                 raise StreamingBadAudioError(
                                     msg or "Invalid audio format"
                                 )
+                        if evt.get("type") in ("transcript.completed", "transcript.final"):
+                            evt.setdefault("runtime", "sherpa-onnx")
                         yield evt
 
                 finally:

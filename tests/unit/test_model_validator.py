@@ -228,3 +228,209 @@ def test_validate_endpoints():
             assert r2.json()["valid"] is True
     finally:
         app.dependency_overrides.pop(require_admin_key, None)
+
+
+@pytest.mark.asyncio
+async def test_parakeet_routes_to_native_bridge():
+    from app.providers.streaming_stt_client import StreamingSTTClient
+    from app.services.model_registry import model_registry
+
+    client = StreamingSTTClient()
+    called = {"bridge": 0, "sherpa": 0}
+
+    async def fake_bridge(audio_stream, target_model, target_lang, timeout=15.0):
+        called["bridge"] += 1
+        yield {
+            "type": "transcript.completed",
+            "text": "hello world",
+            "model": target_model,
+            "model_used": target_model,
+            "runtime": "parakeet-cpp",
+        }
+
+    async def fake_sherpa(audio_stream, target_model, target_lang):
+        called["sherpa"] += 1
+        yield {"type": "transcript.completed", "text": "", "runtime": "sherpa-onnx"}
+
+    async def empty_audio():
+        if False:
+            yield b""
+
+    with (
+        patch.object(
+            model_registry,
+            "get_model_streaming_spec",
+            new=AsyncMock(
+                return_value={
+                    "transports": ["batch_http", "ws_stream_native"],
+                    "streaming_mode": "native",
+                    "streaming_backend": "parakeet_native",
+                }
+            ),
+        ),
+        patch("app.services.streaming_bridge_client.stream_via_bridge", side_effect=fake_bridge),
+        patch.object(client, "_stream_sherpa", side_effect=fake_sherpa),
+    ):
+        events = [
+            evt
+            async for evt in client.stream(
+                empty_audio(),
+                model="parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            )
+        ]
+
+    assert called["bridge"] == 1
+    assert called["sherpa"] == 0
+    assert events[-1]["runtime"] == "parakeet-cpp"
+
+
+@pytest.mark.asyncio
+async def test_parakeet_never_routes_to_sherpa_when_backend_missing():
+    from app.providers.streaming_stt_client import StreamingSTTClient
+    from app.services.model_registry import model_registry
+
+    client = StreamingSTTClient()
+    called = {"localai": 0, "sherpa": 0}
+
+    async def fake_localai(audio_stream, target_model, target_lang):
+        called["localai"] += 1
+        yield {"type": "transcript.completed", "text": "ok", "runtime": "parakeet-cpp"}
+
+    async def fake_sherpa(audio_stream, target_model, target_lang):
+        called["sherpa"] += 1
+        yield {"type": "transcript.completed", "text": "", "runtime": "sherpa-onnx"}
+
+    async def empty_audio():
+        if False:
+            yield b""
+
+    with (
+        patch.object(
+            model_registry,
+            "get_model_streaming_spec",
+            new=AsyncMock(
+                return_value={
+                    "transports": ["ws_stream_native"],
+                    "streaming_mode": "native",
+                    "streaming_backend": None,
+                }
+            ),
+        ),
+        patch.object(client, "_stream_localai", side_effect=fake_localai),
+        patch.object(client, "_stream_sherpa", side_effect=fake_sherpa),
+    ):
+        events = [
+            evt
+            async for evt in client.stream(
+                empty_audio(),
+                model="parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            )
+        ]
+
+    assert called["sherpa"] == 0
+    assert called["localai"] == 1
+    assert events[-1]["runtime"] == "parakeet-cpp"
+
+
+@pytest.mark.asyncio
+async def test_sherpa_routes_to_sherpa():
+    from app.providers.streaming_stt_client import StreamingSTTClient
+    from app.services.model_registry import model_registry
+
+    client = StreamingSTTClient()
+    called = {"bridge": 0, "sherpa": 0}
+
+    async def fake_sherpa(audio_stream, target_model, target_lang):
+        called["sherpa"] += 1
+        yield {"type": "transcript.completed", "text": "hi", "runtime": "sherpa-onnx"}
+
+    async def empty_audio():
+        if False:
+            yield b""
+
+    with (
+        patch.object(
+            model_registry,
+            "get_model_streaming_spec",
+            new=AsyncMock(
+                return_value={
+                    "transports": ["ws_stream_native"],
+                    "streaming_mode": "native",
+                    "streaming_backend": "sherpa",
+                }
+            ),
+        ),
+        patch.object(client, "_stream_sherpa", side_effect=fake_sherpa),
+    ):
+        events = [
+            evt
+            async for evt in client.stream(
+                empty_audio(),
+                model="sherpa-onnx-streaming-zipformer-en-20m",
+            )
+        ]
+
+    assert called["sherpa"] == 1
+    assert events[-1]["runtime"] == "sherpa-onnx"
+
+
+def test_map_bridge_event_includes_runtime():
+    from app.services.streaming_bridge_client import _map_bridge_event
+
+    mapped = _map_bridge_event(
+        {
+            "type": "transcript.completed",
+            "text": "test transcript",
+            "model_used": "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            "duration": 1.2,
+        },
+        "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+    )
+    assert mapped is not None
+    assert mapped["runtime"] == "parakeet-cpp"
+    assert mapped["model"] == "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b"
+
+
+def test_gallery_install_rejects_pre_download_failure():
+    from app.core.security import ApiKeyRecord, require_admin_key
+    from app.main import app
+    from app.services.model_validator import ValidationResult, model_validator
+
+    fake_admin = ApiKeyRecord(
+        id="admin-test",
+        name="admin",
+        role="admin",
+        scopes=["admin", "stt", "llm", "tts"],
+        rpm_limit=100,
+        max_concurrent=10,
+        monthly_token_quota=0,
+        monthly_audio_seconds_quota=0,
+        allowed_models=["*"],
+        profile_id=None,
+        created_at=0.0,
+    )
+    app.dependency_overrides[require_admin_key] = lambda: fake_admin
+    try:
+        client = TestClient(app)
+        failed_pre = ValidationResult(
+            valid=False,
+            phase="pre_download",
+            model_id="parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            backend="parakeet-cpp",
+            task="stt",
+            errors=["Required native library 'libparakeet.so' not found"],
+            recommended_runtime="native_bridge",
+        )
+        with patch.object(
+            model_validator,
+            "validate_pre_download",
+            new=AsyncMock(return_value=failed_pre),
+        ):
+            resp = client.post(
+                "/v1/models/install",
+                json={"model_id": "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b"},
+            )
+            assert resp.status_code == 422
+            assert "libparakeet.so" in str(resp.json())
+    finally:
+        app.dependency_overrides.pop(require_admin_key, None)
