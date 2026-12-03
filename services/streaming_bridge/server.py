@@ -13,12 +13,50 @@ Enforces:
 
 from __future__ import annotations
 
+import glob
+import os
+import site
+
+
+def _ensure_cuda_paths() -> None:
+    """Ensure CUDA and parakeet shared library directories are in LD_LIBRARY_PATH."""
+    extra_paths: list[str] = []
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    for pattern in (
+        os.path.join(root, "backends", "*parakeet*", "lib"),
+        os.path.join(root, "backends", "*parakeet*"),
+        os.path.join(os.path.dirname(root), "LocalAI", "backends", "*parakeet*", "lib"),
+    ):
+        for d in sorted(glob.glob(pattern)):
+            if os.path.isdir(d) and d not in extra_paths:
+                extra_paths.append(d)
+
+    for d in ("/usr/local/cuda/lib64", "/usr/local/cuda-12/lib64"):
+        if os.path.isdir(d) and d not in extra_paths:
+            extra_paths.append(d)
+
+    try:
+        for sp in site.getsitepackages():
+            for nvidia_lib in sorted(glob.glob(os.path.join(sp, "nvidia", "*", "lib"))):
+                if os.path.isdir(nvidia_lib) and nvidia_lib not in extra_paths:
+                    extra_paths.append(nvidia_lib)
+    except Exception:
+        pass
+
+    if extra_paths:
+        current = os.environ.get("LD_LIBRARY_PATH", "")
+        existing = [p for p in current.split(":") if p]
+        merged = [p for p in extra_paths if p not in existing] + existing
+        os.environ["LD_LIBRARY_PATH"] = ":".join(merged)
+
+
+_ensure_cuda_paths()
+
 import asyncio
 import hmac
 import ipaddress
 import json
 import logging
-import os
 import time
 from typing import Any, Dict, Optional
 import uuid
@@ -56,6 +94,13 @@ from services.streaming_bridge.scheduler.bridge_scheduler import (
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("streaming_bridge_server")
+try:
+    os.makedirs("logs", exist_ok=True)
+    _fh = logging.FileHandler(os.path.join("logs", "streaming-bridge.log"))
+    _fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    logging.getLogger().addHandler(_fh)
+except Exception:
+    pass
 
 app = FastAPI(title="Native Streaming STT Service", version="2.0.0")
 
@@ -64,6 +109,8 @@ active_sessions: Dict[str, Dict[str, Any]] = {}
 scheduler: Optional[BridgeScheduler] = None
 engine: Optional[StreamingEngine] = None
 _resolved_model_cache: Dict[str, str] = {}
+_engine_startup_status: str = "initializing"
+_engine_startup_error: Optional[str] = None
 
 
 def _build_default_engine() -> ParakeetNativeEngine:
@@ -119,7 +166,9 @@ def _discover_cache_aware_models() -> list[dict[str, str]]:
 
 @app.on_event("startup")
 async def startup_event() -> None:
-    global scheduler, engine
+    global scheduler, engine, _engine_startup_status, _engine_startup_error
+    logger.info("=== Streaming Bridge Startup ===")
+    logger.info("LD_LIBRARY_PATH: %s", os.environ.get("LD_LIBRARY_PATH", "NOT SET"))
     if not settings.STREAMING_BRIDGE_INTERNAL_TOKEN or not settings.STREAMING_BRIDGE_INTERNAL_TOKEN.strip():
         raise RuntimeError("STREAMING_BRIDGE_INTERNAL_TOKEN not configured in .env; bridge server refusing to start")
 
@@ -135,36 +184,55 @@ async def startup_event() -> None:
 
     # Auto-start worker and preload default cache-aware parakeet model if available
     if engine.health().get("engine") == "ParakeetNativeEngine":
+        try:
+            from services.streaming_bridge.engines.parakeet_native import resolve_parakeet_library
+
+            logger.info("Resolved parakeet library: %s", resolve_parakeet_library(settings.STREAMING_NATIVE_LIB_PATH))
+        except Exception as lib_exc:
+            logger.error("Failed resolving parakeet library: %s", lib_exc, exc_info=True)
+
         preferred = os.environ.get("STREAMING_DEFAULT_MODEL", "").strip()
-        candidates = _discover_cache_aware_models()
+        try:
+            candidates = _discover_cache_aware_models()
+            logger.info("Discovered %d cache-aware parakeet model(s): %s", len(candidates), [c["id"] for c in candidates])
+        except Exception as disc_exc:
+            logger.error("Model discovery failed: %s", disc_exc, exc_info=True)
+            candidates = []
+
         target = None
         if preferred:
             target = next((c for c in candidates if c["id"] == preferred), None)
             if target is None:
                 try:
                     target = {"id": preferred, "model_path": resolve_streaming_model_gguf(preferred)}
-                except ModelResolutionError:
+                except ModelResolutionError as mre:
+                    logger.warning("Preferred STREAMING_DEFAULT_MODEL '%s' could not be resolved: %s", preferred, mre)
                     target = None
         if target is None and candidates:
             target = candidates[0]
 
         if target is not None:
+            logger.info("Auto-loading default Parakeet model '%s' (%s)...", target["id"], target["model_path"])
             try:
                 _resolved_model_cache[target["id"]] = target["model_path"]
                 await engine.load(target["model_path"])
-                logger.info(
-                    "Auto-loaded default Parakeet model '%s' (%s)",
-                    target["id"],
-                    target["model_path"],
-                )
+                _engine_startup_status = "ready"
+                _engine_startup_error = None
+                h = engine.health()
+                logger.info("Engine started: ready=%s, worker_pid=%s", h.get("ready"), h.get("worker_pid"))
             except Exception as load_exc:
-                logger.warning(
-                    "Auto-load of Parakeet model '%s' failed on startup (engine will remain lazy): %s",
+                _engine_startup_status = "load_failed"
+                _engine_startup_error = str(load_exc)
+                logger.error(
+                    "Auto-load of Parakeet model '%s' failed on startup: %s",
                     target["id"],
                     load_exc,
+                    exc_info=True,
                 )
         else:
-            logger.info("No cache-aware parakeet-cpp model found on startup; engine awaiting /models/load or /ws")
+            _engine_startup_status = "no_models_found"
+            _engine_startup_error = None
+            logger.warning("No cache-aware parakeet-cpp models found on disk; engine waiting for POST /models/load")
 
     logger.info("Native Streaming STT Service started on port %d", settings.STREAMING_BRIDGE_PORT)
 
@@ -207,6 +275,13 @@ async def health_check(request: Request):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Loopback only")
 
     metrics = scheduler.get_metrics() if scheduler else {}
+    engine_health = engine.health() if engine else {"ready": False}
+    if not engine_health.get("ready"):
+        engine_health.setdefault("status", _engine_startup_status)
+        if _engine_startup_error:
+            engine_health.setdefault("startup_error", _engine_startup_error)
+    else:
+        engine_health.setdefault("status", "ready")
     return {
         "status": "healthy",
         "service": "streaming_bridge",
@@ -214,7 +289,7 @@ async def health_check(request: Request):
         "port": settings.STREAMING_BRIDGE_PORT,
         "active_streams": len(active_sessions),
         "max_streams": settings.STREAMING_BRIDGE_MAX_STREAMS,
-        "engine": engine.health() if engine else {"ready": False},
+        "engine": engine_health,
         "metrics": metrics,
     }
 

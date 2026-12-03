@@ -344,7 +344,7 @@ start_streaming_bridge() {
 
     (
         cd "${ROOT_DIR}"
-        mkdir -p "${ROOT_DIR}/.pids"
+        mkdir -p "${ROOT_DIR}/.pids" "${LOGS_DIR}"
         local parakeet_so=""
         if command -v detect_parakeet_backend >/dev/null 2>&1; then
             parakeet_so="$(detect_parakeet_backend 2>/dev/null || true)"
