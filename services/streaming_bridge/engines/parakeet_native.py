@@ -226,6 +226,15 @@ class ParakeetNativeEngine(StreamingEngine):
             gomp_wait_policy=self.gomp_wait_policy,
             omp_proc_bind=self.omp_proc_bind,
         )
+        if platform.system() == "Linux":
+            lib_dir = str(Path(lib).resolve().parent)
+            ld_parts = [lib_dir]
+            if Path("/usr/local/cuda/lib64").is_dir():
+                ld_parts.append("/usr/local/cuda/lib64")
+            existing_ld = env.get("LD_LIBRARY_PATH", "")
+            if existing_ld:
+                ld_parts.append(existing_ld)
+            env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
         return cmd, env
 
     async def _terminate_proc(self) -> None:

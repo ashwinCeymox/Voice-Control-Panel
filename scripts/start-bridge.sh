@@ -74,6 +74,16 @@ fi
 log_info "Starting Native Streaming STT service on 127.0.0.1:${BRIDGE_PORT}..."
 (
     cd "${ROOT_DIR}"
+    if [ -n "${STREAMING_NATIVE_LIB_PATH:-}" ] && [ -f "${STREAMING_NATIVE_LIB_PATH}" ]; then
+        export LD_LIBRARY_PATH="$(dirname "${STREAMING_NATIVE_LIB_PATH}"):${LD_LIBRARY_PATH:-}"
+    elif [ -d "${ROOT_DIR}/backends/cuda12-parakeet-cpp/lib" ]; then
+        export LD_LIBRARY_PATH="${ROOT_DIR}/backends/cuda12-parakeet-cpp/lib:${LD_LIBRARY_PATH:-}"
+    elif [ -d "${ROOT_DIR}/backends/cuda13-parakeet-cpp/lib" ]; then
+        export LD_LIBRARY_PATH="${ROOT_DIR}/backends/cuda13-parakeet-cpp/lib:${LD_LIBRARY_PATH:-}"
+    fi
+    if [ -d "/usr/local/cuda/lib64" ]; then
+        export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    fi
     STREAMING_BRIDGE_PORT="${BRIDGE_PORT}" \
     STT_STREAM_NATIVE_ENABLED="true" \
     STREAMING_BRIDGE_ENABLED="true" \

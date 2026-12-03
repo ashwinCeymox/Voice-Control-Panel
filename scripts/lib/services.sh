@@ -345,6 +345,30 @@ start_streaming_bridge() {
     (
         cd "${ROOT_DIR}"
         mkdir -p "${ROOT_DIR}/.pids"
+        local parakeet_so=""
+        if command -v detect_parakeet_backend >/dev/null 2>&1; then
+            parakeet_so="$(detect_parakeet_backend 2>/dev/null || true)"
+        elif [ -n "${STREAMING_NATIVE_LIB_PATH:-}" ] && [ -f "${STREAMING_NATIVE_LIB_PATH}" ]; then
+            parakeet_so="${STREAMING_NATIVE_LIB_PATH}"
+        fi
+        if [ -n "${parakeet_so}" ]; then
+            local parakeet_lib_dir
+            parakeet_lib_dir="$(dirname "${parakeet_so}")"
+            export LD_LIBRARY_PATH="${parakeet_lib_dir}:${LD_LIBRARY_PATH:-}"
+        fi
+        if [ -d "/usr/local/cuda/lib64" ]; then
+            export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+        fi
+        local nvidia_lib
+        for nvidia_lib in \
+            /usr/local/lib/python3.*/dist-packages/nvidia/cuda_runtime/lib \
+            /usr/local/lib/python3.*/dist-packages/nvidia/cublas/lib \
+            "${ROOT_DIR}/.venv"/lib/python3.*/site-packages/nvidia/cuda_runtime/lib \
+            "${ROOT_DIR}/.venv"/lib/python3.*/site-packages/nvidia/cublas/lib; do
+            if [ -d "${nvidia_lib}" ]; then
+                export LD_LIBRARY_PATH="${nvidia_lib}:${LD_LIBRARY_PATH:-}"
+            fi
+        done
         STREAMING_BRIDGE_PORT="${STREAMING_BRIDGE_PORT}" \
         STT_STREAM_NATIVE_ENABLED="true" \
         STREAMING_BRIDGE_ENABLED="true" \
