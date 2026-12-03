@@ -176,6 +176,17 @@ class ModelRegistryService:
         except Exception:
             pass
 
+        if not all_localai:
+            models_dir_cfg = getattr(settings, "LOCALAI_MODELS_PATH", None)
+            if models_dir_cfg:
+                mdir = Path(str(models_dir_cfg))
+                if mdir.is_dir():
+                    for yp in sorted(mdir.glob("*.yaml")):
+                        if yp.name.startswith("._"):
+                            continue
+                        if yp.stem and yp.stem not in all_localai:
+                            all_localai.append(yp.stem)
+
         for mid in all_localai:
             lower_mid = mid.lower()
             if lower_mid in ("parakeet-cpp", "llama-cpp", "whisper-cpp", "piper", "vits", "localai") or any(

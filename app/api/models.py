@@ -45,6 +45,48 @@ async def list_models(
             include_unclassified=False,
         )
 
+        # Enrich cache-aware parakeet-cpp STT models with native streaming metadata when bridge is ready
+        bridge_ready: Optional[bool] = None
+        for m in registered:
+            if m.get("task") == "stt" and m.get("streaming_mode") != "native":
+                from app.services.streaming_bridge_client import (
+                    is_native_parakeet_eligible,
+                    native_service_enabled,
+                    resolve_stt_streaming_metadata,
+                )
+
+                if is_native_parakeet_eligible(m.get("id")):
+                    meta = resolve_stt_streaming_metadata(
+                        m["id"],
+                        engine=m.get("engine"),
+                        runtime=m.get("runtime"),
+                    )
+                    if meta.get("streaming_mode") != "native" and native_service_enabled():
+                        if bridge_ready is None:
+                            bridge_ready = False
+                            try:
+                                import httpx
+                                from app.core.config import settings
+
+                                b_url = getattr(settings, "STREAMING_BRIDGE_URL", "http://127.0.0.1:8089").rstrip("/")
+                                async with httpx.AsyncClient(timeout=1.0) as client:
+                                    hr = await client.get(f"{b_url}/health")
+                                    if hr.status_code == 200 and (hr.json().get("engine") or {}).get("ready"):
+                                        bridge_ready = True
+                            except Exception:
+                                bridge_ready = False
+                        if bridge_ready:
+                            meta = {
+                                "transports": ["batch_http", "ws_stream_native"],
+                                "streaming_mode": "native",
+                                "streaming_backend": "parakeet_native",
+                            }
+                    if meta.get("streaming_mode") == "native":
+                        m["streaming_mode"] = "native"
+                        m["streaming_backend"] = meta.get("streaming_backend")
+                        m["transports"] = meta.get("transports", ["batch_http", "ws_stream_native"])
+                        m["kind"] = "streaming"
+
         data = [
             ModelInfo(
                 id=m["id"],

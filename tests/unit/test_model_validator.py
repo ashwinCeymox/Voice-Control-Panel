@@ -720,6 +720,57 @@ async def test_bridge_startup_catches_base_exception_and_stays_alive(tmp_path: P
                 await bridge_server.shutdown_event()
 
 
+def test_models_endpoint_enriches_parakeet_when_bridge_ready():
+    """GET /v1/models enriches cache-aware parakeet-cpp models when :8089 bridge is ready."""
+    from unittest.mock import MagicMock
+    from app.core.config import settings
+    from app.main import app
+    from app.services.model_registry import model_registry
+
+    sample_models = [
+        {
+            "id": "parakeet-cpp-realtime-scene-speakers",
+            "display_name": "parakeet-cpp-realtime-scene-speakers",
+            "task": "stt",
+            "kind": "batch",
+            "engine": "localai",
+            "runtime": "parakeet.cpp",
+            "backend": "parakeet.cpp",
+            "available": True,
+            "installed": True,
+            "streaming_mode": "none",
+            "streaming_backend": None,
+            "transports": ["batch_http"],
+        }
+    ]
+    mock_health_resp = MagicMock()
+    mock_health_resp.status_code = 200
+    mock_health_resp.json.return_value = {"status": "healthy", "engine": {"ready": True, "worker_pid": 10339}}
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.get.return_value = mock_health_resp
+
+    with (
+        patch.object(settings, "ADMIN_API_KEY", "admin-shared-key"),
+        patch.object(settings, "STT_STREAM_NATIVE_ENABLED", True),
+        patch.object(model_registry, "list_models", new=AsyncMock(return_value=sample_models)),
+        patch("httpx.AsyncClient", return_value=mock_client),
+    ):
+        client = TestClient(app)
+        resp = client.get(
+            "/v1/models?task=stt&available=true",
+            headers={"Authorization": "Bearer admin-shared-key"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["data"][0]
+        assert item["id"] == "parakeet-cpp-realtime-scene-speakers"
+        assert item["kind"] == "streaming"
+        assert item["streaming_mode"] == "native"
+        assert item["streaming_backend"] == "parakeet_native"
+        assert "ws_stream_native" in item["transports"]
+
+
 @pytest.mark.asyncio
 async def test_crispasr_model_classified_as_batch_with_runtime(tmp_path: Path):
     from unittest.mock import MagicMock
