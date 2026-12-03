@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import {
   Cpu,
   Download,
@@ -224,28 +224,104 @@ export const ModelsRegistry: React.FC = () => {
     }
   };
 
-  const filteredModels = models.filter((m) => {
-    if (activeTab === 'installed' && !m.installed) return false;
-    if (categoryFilter === 'stt-streaming' && (m.category !== 'stt' || m.kind !== 'streaming')) return false;
-    if (categoryFilter === 'stt-batch' && (m.category !== 'stt' || m.kind === 'streaming')) return false;
-    if (backendFilter !== 'all') {
-      const b = (m.backend || m.provider || m.id || '').toLowerCase().replace(/\./g, '-');
-      if (!b.includes(backendFilter)) return false;
+  const inferGalleryBackend = useCallback((m: GalleryModel): string => {
+    if (m.backend) {
+      return m.backend.toLowerCase().replace(/\./g, '-');
     }
-    if (nativeOnly) {
-      const uiSpec = resolveSttStreamingUi(m);
-      if (!uiSpec.isNative) return false;
+    const low = `${m.id || ''} ${m.name || ''}`.toLowerCase();
+    if (low.includes('nemo') && !low.includes('parakeet-cpp') && !low.includes('nemotron')) {
+      return 'nemo-speech-cpp';
     }
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      return (
-        m.name.toLowerCase().includes(q) ||
-        m.id.toLowerCase().includes(q) ||
-        m.description.toLowerCase().includes(q)
-      );
+    if (low.includes('parakeet-cpp') || (low.includes('parakeet') && !low.includes('nemo'))) {
+      return 'parakeet-cpp';
     }
-    return true;
-  });
+    if (low.includes('sherpa') || low.includes('zipformer')) {
+      return 'sherpa-onnx';
+    }
+    if (low.includes('whisper')) {
+      return 'whisper';
+    }
+    if (low.includes('silero')) {
+      return 'silero-vad';
+    }
+    return (m.provider || m.id || '').toLowerCase().replace(/\./g, '-');
+  }, []);
+
+  const inferGalleryStreaming = useCallback(
+    (m: GalleryModel): boolean => {
+      if (m.installed) {
+        return resolveSttStreamingUi(m).isNative || m.kind === 'streaming';
+      }
+      if (m.streaming_mode === 'native' || resolveSttStreamingUi(m).isNative) {
+        return true;
+      }
+      const low = `${m.id || ''} ${m.name || ''}`.toLowerCase();
+      const isCtc = low.includes('_ctc') || low.includes('-ctc') || low.includes('ctc_');
+      const isSilero = low.includes('silero-vad') || low.includes('silero_vad');
+      if (isCtc || isSilero) return false;
+
+      const inferredBackend = inferGalleryBackend(m);
+      if (inferredBackend === 'sherpa-onnx') return true;
+      if (
+        inferredBackend === 'parakeet-cpp' &&
+        (low.includes('streaming') || low.includes('realtime') || low.includes('eou') || m.kind === 'streaming')
+      ) {
+        return true;
+      }
+      return m.kind === 'streaming';
+    },
+    [inferGalleryBackend]
+  );
+
+  const baseFilteredModels = useMemo(() => {
+    return models.filter((m) => {
+      if (activeTab === 'installed' && !m.installed) return false;
+      if (backendFilter !== 'all') {
+        const b = m.installed
+          ? (m.backend || m.provider || m.id || '').toLowerCase().replace(/\./g, '-')
+          : inferGalleryBackend(m);
+        if (!b.includes(backendFilter)) return false;
+      }
+      if (nativeOnly) {
+        const isNative = m.installed
+          ? resolveSttStreamingUi(m).isNative
+          : inferGalleryStreaming(m);
+        if (!isNative) return false;
+      }
+      if (searchQuery) {
+        const q = searchQuery.toLowerCase();
+        return (
+          m.name.toLowerCase().includes(q) ||
+          m.id.toLowerCase().includes(q) ||
+          m.description.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [models, activeTab, backendFilter, nativeOnly, searchQuery, inferGalleryBackend, inferGalleryStreaming]);
+
+  const sttBaseModels = useMemo(
+    () => baseFilteredModels.filter((m) => m.category === 'stt'),
+    [baseFilteredModels]
+  );
+  const allSttCount = sttBaseModels.length;
+  const streamingSttCount = useMemo(
+    () => sttBaseModels.filter((m) => inferGalleryStreaming(m)).length,
+    [sttBaseModels, inferGalleryStreaming]
+  );
+  const batchSttCount = allSttCount - streamingSttCount;
+
+  const filteredModels = useMemo(() => {
+    return baseFilteredModels.filter((m) => {
+      if (categoryFilter === 'stt-streaming') {
+        return m.category === 'stt' && inferGalleryStreaming(m);
+      }
+      if (categoryFilter === 'stt-batch') {
+        return m.category === 'stt' && !inferGalleryStreaming(m);
+      }
+      return true;
+    });
+  }, [baseFilteredModels, categoryFilter, inferGalleryStreaming]);
 
   useEffect(() => {
     setCurrentPage(1);
@@ -455,7 +531,7 @@ export const ModelsRegistry: React.FC = () => {
                 : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            All STT ({models.filter((m) => m.category === 'stt').length})
+            All STT ({allSttCount})
           </button>
           <button
             onClick={() => setCategoryFilter('stt-streaming')}
@@ -465,7 +541,7 @@ export const ModelsRegistry: React.FC = () => {
                 : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            Streaming ({models.filter((m) => m.category === 'stt' && m.kind === 'streaming').length})
+            Streaming ({streamingSttCount})
           </button>
           <button
             onClick={() => setCategoryFilter('stt-batch')}
@@ -475,7 +551,7 @@ export const ModelsRegistry: React.FC = () => {
                 : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            Batch ({models.filter((m) => m.category === 'stt' && m.kind !== 'streaming').length})
+            Batch ({batchSttCount})
           </button>
         </div>
       )}
