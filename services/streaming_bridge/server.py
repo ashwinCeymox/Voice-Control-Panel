@@ -87,6 +87,36 @@ def _resolve_pause_enabled() -> bool:
     return bool(get_host_fingerprint().get("is_cpu_bound", True))
 
 
+def _discover_cache_aware_models() -> list[dict[str, str]]:
+    """Discover installed cache-aware parakeet-cpp models with valid GGUF files."""
+    from pathlib import Path
+    from app.services.streaming_bridge_client import is_cache_aware_streaming_model
+
+    models_dir = Path(str(getattr(settings, "LOCALAI_MODELS_PATH", None) or "models"))
+    found: list[dict[str, str]] = []
+    if not models_dir.is_dir():
+        return found
+
+    for yp in sorted(models_dir.glob("*.yaml")):
+        if yp.name.startswith("._"):
+            continue
+        mid = yp.stem
+        try:
+            yaml_txt = yp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "parakeet" not in mid.lower() and "parakeet-cpp" not in yaml_txt.lower():
+            continue
+        if not is_cache_aware_streaming_model(mid, yaml_text=yaml_txt):
+            continue
+        try:
+            gguf = resolve_streaming_model_gguf(mid, models_dir=models_dir)
+            found.append({"id": mid, "model_path": gguf})
+        except ModelResolutionError:
+            continue
+    return found
+
+
 @app.on_event("startup")
 async def startup_event() -> None:
     global scheduler, engine
@@ -102,6 +132,40 @@ async def startup_event() -> None:
     scheduler.start()
     if engine is None:
         engine = _build_default_engine()
+
+    # Auto-start worker and preload default cache-aware parakeet model if available
+    if engine.health().get("engine") == "ParakeetNativeEngine":
+        preferred = os.environ.get("STREAMING_DEFAULT_MODEL", "").strip()
+        candidates = _discover_cache_aware_models()
+        target = None
+        if preferred:
+            target = next((c for c in candidates if c["id"] == preferred), None)
+            if target is None:
+                try:
+                    target = {"id": preferred, "model_path": resolve_streaming_model_gguf(preferred)}
+                except ModelResolutionError:
+                    target = None
+        if target is None and candidates:
+            target = candidates[0]
+
+        if target is not None:
+            try:
+                _resolved_model_cache[target["id"]] = target["model_path"]
+                await engine.load(target["model_path"])
+                logger.info(
+                    "Auto-loaded default Parakeet model '%s' (%s)",
+                    target["id"],
+                    target["model_path"],
+                )
+            except Exception as load_exc:
+                logger.warning(
+                    "Auto-load of Parakeet model '%s' failed on startup (engine will remain lazy): %s",
+                    target["id"],
+                    load_exc,
+                )
+        else:
+            logger.info("No cache-aware parakeet-cpp model found on startup; engine awaiting /models/load or /ws")
+
     logger.info("Native Streaming STT Service started on port %d", settings.STREAMING_BRIDGE_PORT)
 
 
@@ -152,6 +216,54 @@ async def health_check(request: Request):
         "max_streams": settings.STREAMING_BRIDGE_MAX_STREAMS,
         "engine": engine.health() if engine else {"ready": False},
         "metrics": metrics,
+    }
+
+
+@app.get("/models")
+async def list_bridge_models(request: Request):
+    if not verify_loopback(request.client.host if request.client else None):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Loopback only")
+    loaded_path = getattr(engine, "_model_path", None) if engine else None
+    return {
+        "engine_ready": bool(engine and engine.health().get("ready")),
+        "loaded_model_path": loaded_path,
+        "models": _discover_cache_aware_models(),
+    }
+
+
+@app.post("/models/load")
+async def load_bridge_model(
+    request: Request,
+    x_bridge_token: Optional[str] = Header(None, alias="X-Bridge-Token"),
+):
+    global engine
+    if not verify_loopback(request.client.host if request.client else None):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Loopback only")
+    if not verify_token(x_bridge_token):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid internal token")
+
+    payload = await request.json()
+    model_id = str(payload.get("model") or "").strip()
+    if not model_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing 'model' field")
+
+    if engine is None:
+        engine = _build_default_engine()
+
+    try:
+        gguf_path = _resolved_model_cache.get(model_id) or resolve_streaming_model_gguf(model_id)
+        _resolved_model_cache[model_id] = gguf_path
+        await engine.load(gguf_path)
+    except ModelResolutionError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to load model '{model_id}': {exc}")
+
+    return {
+        "status": "loaded",
+        "model": model_id,
+        "model_path": gguf_path,
+        "engine": engine.health(),
     }
 
 

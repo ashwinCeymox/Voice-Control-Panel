@@ -265,6 +265,32 @@ class VoiceBusyManager:
 voice_signal_manager = VoiceBusyManager()
 
 
+async def load_model_on_bridge(model_id: str) -> Dict[str, Any]:
+    """Ensure a parakeet-cpp model is loaded on the :8089 bridge daemon."""
+    if not native_service_enabled():
+        raise StreamingUnavailableError("Native streaming bridge is disabled")
+    token = getattr(settings, "STREAMING_BRIDGE_INTERNAL_TOKEN", None)
+    if not token or not str(token).strip():
+        raise StreamingUnavailableError("STREAMING_BRIDGE_INTERNAL_TOKEN not configured")
+
+    bridge_url = getattr(settings, "STREAMING_BRIDGE_URL", "http://127.0.0.1:8089").rstrip("/")
+    headers = {"X-Bridge-Token": str(token).strip()}
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            f"{bridge_url}/models/load",
+            json={"model": model_id},
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            detail = resp.text
+            try:
+                detail = resp.json().get("detail", detail)
+            except Exception:
+                pass
+            raise StreamingUnavailableError(f"Bridge model load failed ({resp.status_code}): {detail}")
+        return resp.json()
+
+
 async def stream_via_bridge(
     audio_stream: AsyncGenerator[bytes, None],
     target_model: str,

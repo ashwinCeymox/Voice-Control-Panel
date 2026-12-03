@@ -109,6 +109,32 @@ class StreamingSTTClient(STTProvider):
 
     async def preflight(self, model: str) -> Dict[str, Any]:
         """Verify service is running and requested model is loaded/available."""
+        from app.services.model_registry import model_registry
+        from app.services.streaming_bridge_client import (
+            is_native_parakeet_eligible,
+            load_model_on_bridge,
+            native_service_enabled,
+        )
+
+        spec = await model_registry.get_model_streaming_spec(model)
+        if spec.get("streaming_backend") == "parakeet_native" or (
+            native_service_enabled() and is_native_parakeet_eligible(model)
+        ):
+            bridge_url = getattr(settings, "STREAMING_BRIDGE_URL", "http://127.0.0.1:8089").rstrip("/")
+            try:
+                async with httpx.AsyncClient(timeout=3.0) as client:
+                    h_resp = await client.get(f"{bridge_url}/health")
+                    if h_resp.status_code == 200:
+                        h_data = h_resp.json()
+                        eng = h_data.get("engine") or {}
+                        if not eng.get("ready"):
+                            await load_model_on_bridge(model)
+                        return {"status": "ready", "model": model, "engine": "parakeet_native", "health": h_data}
+            except Exception as e:
+                logger.warning("Native streaming bridge preflight failed for '%s': %s", model, e)
+                raise StreamingUnavailableError(f"Parakeet native bridge (:8089) unreachable: {e}")
+            raise StreamingUnavailableError("Parakeet native bridge (:8089) returned non-200 health")
+
         if self.is_localai_model(model):
             alias_map = {
                 "parakeet-cpp-realtime_eou_120m-v1": "parakeet-cpp-realtime-scene",

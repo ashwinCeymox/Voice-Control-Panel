@@ -596,6 +596,92 @@ def test_gallery_shows_parakeet_with_backend_warning_when_lib_missing():
 
 
 @pytest.mark.asyncio
+async def test_bridge_models_and_load_endpoints(tmp_path: Path):
+    """Bridge GET /models and POST /models/load discover and load cache-aware parakeet models."""
+    from unittest.mock import MagicMock
+    from app.core.config import settings
+    from services.streaming_bridge import server as bridge_server
+
+    sub = tmp_path / "parakeet-cpp"
+    sub.mkdir()
+    gguf = sub / "nemotron-3.5-asr-streaming-0.6b.gguf"
+    gguf.write_bytes(b"GGUF")
+    (tmp_path / "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b.yaml").write_text(
+        "name: parakeet-cpp-nemotron-3.5-asr-streaming-0.6b\nbackend: parakeet-cpp\nparameters:\n  model: parakeet-cpp/nemotron-3.5-asr-streaming-0.6b.gguf\n",
+        encoding="utf-8",
+    )
+
+    fake_engine = MagicMock()
+    fake_engine._model_path = None
+    fake_engine.health.return_value = {"engine": "ParakeetNativeEngine", "ready": True, "worker_pid": 9999}
+    fake_engine.load = AsyncMock()
+
+    with (
+        patch.object(settings, "LOCALAI_MODELS_PATH", str(tmp_path)),
+        patch.object(settings, "STREAMING_BRIDGE_INTERNAL_TOKEN", "bridge-secret"),
+        patch.object(bridge_server, "engine", fake_engine),
+    ):
+        client = TestClient(bridge_server.app)
+        r_list = client.get("/models")
+        assert r_list.status_code == 200
+        mids = [m["id"] for m in r_list.json()["models"]]
+        assert "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b" in mids
+
+        r_load = client.post(
+            "/models/load",
+            json={"model": "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b"},
+            headers={"X-Bridge-Token": "bridge-secret"},
+        )
+        assert r_load.status_code == 200
+        assert r_load.json()["status"] == "loaded"
+        assert r_load.json()["engine"]["worker_pid"] == 9999
+        fake_engine.load.assert_awaited_once_with(str(gguf.resolve()))
+
+
+@pytest.mark.asyncio
+async def test_preflight_auto_loads_parakeet_on_bridge_when_not_ready():
+    """StreamingSTTClient.preflight() loads parakeet model on :8089 if engine.ready is false."""
+    from unittest.mock import MagicMock
+    from app.providers.streaming_stt_client import StreamingSTTClient
+    from app.services.model_registry import model_registry
+
+    mock_health_resp = MagicMock()
+    mock_health_resp.status_code = 200
+    mock_health_resp.json.return_value = {
+        "status": "healthy",
+        "engine": {"engine": "ParakeetNativeEngine", "ready": False, "worker_pid": None},
+    }
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.get.return_value = mock_health_resp
+
+    stt_client = StreamingSTTClient()
+    with (
+        patch.object(
+            model_registry,
+            "get_model_streaming_spec",
+            new=AsyncMock(
+                return_value={
+                    "transports": ["batch_http", "ws_stream_native"],
+                    "streaming_mode": "native",
+                    "streaming_backend": "parakeet_native",
+                }
+            ),
+        ),
+        patch("app.providers.streaming_stt_client.httpx.AsyncClient", return_value=mock_client),
+        patch(
+            "app.services.streaming_bridge_client.load_model_on_bridge",
+            new=AsyncMock(return_value={"status": "loaded"}),
+        ) as mock_load,
+    ):
+        res = await stt_client.preflight("parakeet-cpp-nemotron-3.5-asr-streaming-0.6b")
+
+    assert res["status"] == "ready"
+    assert res["engine"] == "parakeet_native"
+    mock_load.assert_awaited_once_with("parakeet-cpp-nemotron-3.5-asr-streaming-0.6b")
+
+
+@pytest.mark.asyncio
 async def test_crispasr_model_classified_as_batch_with_runtime(tmp_path: Path):
     from unittest.mock import MagicMock
     from app.services.model_registry import ModelRegistryService
