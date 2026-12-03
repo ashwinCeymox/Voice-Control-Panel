@@ -772,6 +772,44 @@ def test_models_endpoint_enriches_parakeet_when_bridge_ready():
 
 
 @pytest.mark.asyncio
+async def test_transcriptions_endpoint_routes_parakeet_to_bridge():
+    """POST /v1/audio/transcriptions routes parakeet-cpp models to StreamingSTTClient (:8089), not LocalAI (:8080)."""
+    from app.core.config import settings
+    from app.main import app
+    from app.providers.streaming_stt_client import StreamingSTTClient
+    from app.schemas.audio import TranscriptResponse
+    from app.services.model_registry import model_registry
+
+    with (
+        patch.object(settings, "ADMIN_API_KEY", "admin-shared-key"),
+        patch.object(settings, "STT_STREAM_NATIVE_ENABLED", True),
+        patch.object(model_registry, "list_models", new=AsyncMock(return_value=[])),
+        patch.object(
+            StreamingSTTClient,
+            "transcribe",
+            new=AsyncMock(
+                return_value=TranscriptResponse(
+                    text="hello from bridge",
+                    language="en",
+                    model="parakeet-cpp-realtime-scene-speakers",
+                    duration=0.5,
+                )
+            ),
+        ) as mock_bridge_tx,
+    ):
+        client = TestClient(app)
+        resp = client.post(
+            "/v1/audio/transcriptions",
+            headers={"Authorization": "Bearer admin-shared-key"},
+            data={"model": "parakeet-cpp-realtime-scene-speakers", "language": "en"},
+            files={"file": ("test.wav", b"RIFF" + b"\x00" * 40 + b"\x01\x02" * 160, "audio/wav")},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["text"] == "hello from bridge"
+        mock_bridge_tx.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_crispasr_model_classified_as_batch_with_runtime(tmp_path: Path):
     from unittest.mock import MagicMock
     from app.services.model_registry import ModelRegistryService

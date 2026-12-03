@@ -465,14 +465,27 @@ async def websocket_stream(
 
         calib_ok, calib_reason, calib_data = is_host_calibrated_and_passing(model)
         if not calib_ok:
-            await send_event({
-                "type": "error",
-                "code": "BRIDGE_NOT_CALIBRATED",
-                "message": calib_reason,
-                "retry_after_ms": 5000,
-            })
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-            return
+            if (
+                "No calibration file found" in calib_reason
+                and active_engine is not None
+                and active_engine.health().get("ready")
+                and os.environ.get("STREAMING_BRIDGE_REQUIRE_CALIBRATION", "false").lower() != "true"
+            ):
+                logger.warning(
+                    "No calibration file for '%s'; allowing stream with default admitted_streams=1 (%s)",
+                    model,
+                    calib_reason,
+                )
+                calib_data = {"admitted_streams": 1}
+            else:
+                await send_event({
+                    "type": "error",
+                    "code": "BRIDGE_NOT_CALIBRATED",
+                    "message": calib_reason,
+                    "retry_after_ms": 5000,
+                })
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
 
         admitted_limit = min(int(calib_data.get("admitted_streams", 0)), settings.STREAMING_BRIDGE_MAX_STREAMS)
         if not local_sched.can_admit(admitted_limit, len(active_sessions)):

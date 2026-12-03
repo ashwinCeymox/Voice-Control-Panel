@@ -76,13 +76,38 @@ async def create_transcription(
         key_id=key.id, backend="stt", max_concurrent=key.max_concurrent
     ):
         try:
-            resp = await stt_client.transcribe(
-                audio_bytes=audio_content,
-                filename=file.filename or "audio.wav",
-                content_type=file.content_type or "audio/wav",
-                model=model,
-                language=language,
+            from app.services.streaming_bridge_client import (
+                is_native_parakeet_eligible,
+                native_service_enabled,
             )
+
+            if is_native_parakeet_eligible(target_model) and native_service_enabled():
+                from app.providers.streaming_stt_client import StreamingSTTClient
+
+                pcm_payload = (
+                    audio_content[44:]
+                    if (
+                        audio_content.startswith(b"RIFF")
+                        and len(audio_content) > 44
+                        and audio_content[8:12] == b"WAVE"
+                    )
+                    else audio_content
+                )
+                resp = await StreamingSTTClient().transcribe(
+                    audio_bytes=pcm_payload,
+                    filename=file.filename or "audio.wav",
+                    content_type=file.content_type or "audio/wav",
+                    model=target_model,
+                    language=language,
+                )
+            else:
+                resp = await stt_client.transcribe(
+                    audio_bytes=audio_content,
+                    filename=file.filename or "audio.wav",
+                    content_type=file.content_type or "audio/wav",
+                    model=model,
+                    language=language,
+                )
             # Rough audio seconds approximation from 16-bit 16kHz mono (32,000 bytes/sec)
             audio_seconds = round(len(audio_content) / 32000.0, 2)
             return resp

@@ -15,6 +15,7 @@ import { StreamingPCMPlayer } from '../audio/pcmPlayer';
 import { VadController } from '../audio/vadController';
 import { ServerEvent, Agent } from '../types/api';
 import { fetchWithAuth, getWebSocketUrl } from '../api/client';
+import { resolveSttStreamingUi } from '../utils/sttStreaming';
 
 type AssistantState = 'idle' | 'listening' | 'transcribing' | 'thinking' | 'speaking';
 
@@ -167,7 +168,12 @@ export const AssistantView: React.FC = () => {
           JSON.stringify({
             type: 'session.start',
             agent_id: agentId,
-            stt_kind: switched?.stt?.kind || 'batch',
+            stt_kind: resolveSttStreamingUi(
+              { id: switched?.stt?.model, kind: switched?.stt?.kind, streaming_mode: switched?.stt?.streaming_mode },
+              'streaming'
+            ).isNative
+              ? 'streaming'
+              : (switched?.stt?.kind || 'batch'),
             input_audio: {
               container: engine === 'silero' ? 'wav' : 'webm',
               codec: engine === 'silero' ? 'pcm' : 'opus',
@@ -582,7 +588,12 @@ export const AssistantView: React.FC = () => {
         JSON.stringify({
           type: 'session.start',
           agent_id: currentAgent?.id,
-          stt_kind: currentAgent?.stt?.kind || 'batch',
+          stt_kind: resolveSttStreamingUi(
+            { id: currentAgent?.stt?.model, kind: currentAgent?.stt?.kind, streaming_mode: currentAgent?.stt?.streaming_mode },
+            'streaming'
+          ).isNative
+            ? 'streaming'
+            : (currentAgent?.stt?.kind || 'batch'),
           input_audio: { container: inputContainer, codec: inputCodec },
           config: { vad_engine: vadEngine, echo_mode: audioMode, barge_in: true },
         })
@@ -684,10 +695,12 @@ export const AssistantView: React.FC = () => {
               <span>•</span>
               <span>
                 STT: {activeAgent?.stt?.model || 'None'} (
-                {activeAgent?.stt?.kind === 'streaming'
-                  ? activeAgent?.stt?.streaming_mode === 'native' || (activeAgent?.stt?.model || '').toLowerCase().includes('sherpa')
-                    ? 'Live (native)'
-                    : 'batch'
+                {resolveSttStreamingUi({
+                  id: activeAgent?.stt?.model,
+                  kind: activeAgent?.stt?.kind,
+                  streaming_mode: activeAgent?.stt?.streaming_mode,
+                }).isNative
+                  ? 'Live (native)'
                   : 'batch'}
                 )
               </span>

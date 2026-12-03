@@ -336,6 +336,16 @@ async def voice_stream(
     def get_stt_kind(ag: Optional[Dict[str, Any]]) -> str:
         if not settings.STT_STREAM_ENABLED:
             return "batch"
+        if ag and "stt" in ag:
+            stt_m = (ag.get("stt") or {}).get("model")
+            if stt_m:
+                from app.services.streaming_bridge_client import (
+                    is_native_parakeet_eligible,
+                    native_service_enabled,
+                )
+
+                if is_native_parakeet_eligible(stt_m) and native_service_enabled():
+                    return "streaming"
         if session_stt_kind in ("batch", "streaming"):
             return session_stt_kind
         if ag and "stt" in ag:
@@ -465,15 +475,39 @@ async def voice_stream(
                     )
                     if not agent_lang or agent_lang == "auto":
                         agent_lang = "en"
-                    transcript_resp = await asyncio.shield(
-                        orchestrator.stt.transcribe(
-                            audio_bytes=bytes(utterance_bytes),
-                            filename=f"utterance.{container}",
-                            content_type=f"audio/{container}",
-                            model=stt_model,
-                            language=agent_lang,
-                        )
+                    from app.services.streaming_bridge_client import (
+                        is_native_parakeet_eligible,
+                        native_service_enabled,
                     )
+
+                    if is_native_parakeet_eligible(stt_model) and native_service_enabled():
+                        raw_u = bytes(utterance_bytes)
+                        pcm_u = (
+                            raw_u[44:]
+                            if (
+                                raw_u.startswith(b"RIFF")
+                                and len(raw_u) > 44
+                                and raw_u[8:12] == b"WAVE"
+                            )
+                            else raw_u
+                        )
+                        transcript_resp = await asyncio.shield(
+                            streaming_stt_client.transcribe(
+                                audio_bytes=pcm_u,
+                                model=stt_model,
+                                language=agent_lang,
+                            )
+                        )
+                    else:
+                        transcript_resp = await asyncio.shield(
+                            orchestrator.stt.transcribe(
+                                audio_bytes=bytes(utterance_bytes),
+                                filename=f"utterance.{container}",
+                                content_type=f"audio/{container}",
+                                model=stt_model,
+                                language=agent_lang,
+                            )
+                        )
                 except asyncio.CancelledError:
                     logger.info(
                         "Turn %s cancelled during STT transcription (LocalAI shielded)",
