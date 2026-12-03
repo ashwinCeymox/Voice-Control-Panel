@@ -12,7 +12,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { GalleryModel, SystemResources, InstallJob } from '../types/api';
-import { fetchWithAuth } from '../api/client';
+import { extractErrorMessage, fetchWithAuth } from '../api/client';
 import { resolveSttStreamingUi } from '../utils/sttStreaming';
 
 export const ModelsRegistry: React.FC = () => {
@@ -61,10 +61,7 @@ export const ModelsRegistry: React.FC = () => {
       const galRes = await fetchWithAuth(`/v1/gallery/models${qs}`);
       if (!galRes.ok) {
         const errData = await galRes.json().catch(() => ({}));
-        const errMsg =
-          errData?.error?.message ||
-          errData?.detail ||
-          `Failed to fetch models (HTTP ${galRes.status})`;
+        const errMsg = extractErrorMessage(errData, `Failed to fetch models (HTTP ${galRes.status})`);
         setFeedback({ type: 'error', msg: errMsg });
         setModels([]);
         return;
@@ -101,11 +98,7 @@ export const ModelsRegistry: React.FC = () => {
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(
-          errData?.error?.message ||
-          errData?.detail ||
-          `Install request failed (HTTP ${res.status})`
-        );
+        throw new Error(extractErrorMessage(errData, `Install request failed (HTTP ${res.status})`));
       }
       const job: InstallJob = await res.json();
       setActiveJobs((prev) => ({ ...prev, [modelId]: job }));
@@ -123,10 +116,7 @@ export const ModelsRegistry: React.FC = () => {
         if (!res.ok) {
           clearInterval(interval);
           const errData = await res.json().catch(() => ({}));
-          const errMsg =
-            errData?.error?.message ||
-            errData?.detail ||
-            `Installation progress poll failed (HTTP ${res.status})`;
+          const errMsg = extractErrorMessage(errData, `Installation progress poll failed (HTTP ${res.status})`);
           setActiveJobs((prev) => {
             const copy = { ...prev };
             delete copy[modelId];
@@ -182,11 +172,7 @@ export const ModelsRegistry: React.FC = () => {
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(
-          errData?.error?.message ||
-          errData?.detail ||
-          `Uninstall failed (HTTP ${res.status})`
-        );
+        throw new Error(extractErrorMessage(errData, `Uninstall failed (HTTP ${res.status})`));
       }
       setFeedback({ type: 'success', msg: `Model ${modelId} uninstalled and freed from disk.` });
       // Optimistically mark model as uninstalled
@@ -220,7 +206,7 @@ export const ModelsRegistry: React.FC = () => {
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err?.detail || err?.error?.message || `Failed to update model classification (HTTP ${res.status})`);
+        throw new Error(extractErrorMessage(err, `Failed to update model classification (HTTP ${res.status})`));
       }
 
       setFeedback({

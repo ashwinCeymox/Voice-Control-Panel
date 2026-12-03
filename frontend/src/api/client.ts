@@ -134,6 +134,33 @@ export async function fetchWithAuth(endpoint: string, options: RequestInit = {})
   });
 }
 
+export function extractErrorMessage(errData: any, fallback = 'Request failed'): string {
+  if (!errData) return fallback;
+  if (typeof errData === 'string') return errData;
+  if (typeof errData?.error?.message === 'string' && errData.error.message) {
+    return errData.error.message;
+  }
+  const detail = errData?.detail;
+  if (typeof detail === 'string' && detail) return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    return detail
+      .map((item: any) => (typeof item === 'string' ? item : item?.msg || item?.message || JSON.stringify(item)))
+      .join('; ');
+  }
+  if (detail && typeof detail === 'object') {
+    if (Array.isArray(detail.errors) && detail.errors.length > 0) {
+      const prefix = typeof detail.message === 'string' && detail.message ? `${detail.message}: ` : '';
+      return `${prefix}${detail.errors.join('; ')}`;
+    }
+    if (typeof detail.message === 'string' && detail.message) return detail.message;
+    if (typeof detail.error === 'string' && detail.error) return detail.error;
+    return JSON.stringify(detail);
+  }
+  if (typeof errData?.message === 'string' && errData.message) return errData.message;
+  if (typeof errData?.error === 'string' && errData.error) return errData.error;
+  return fallback;
+}
+
 export async function apiClient<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const res = await fetchWithAuth(endpoint, options);
 
@@ -141,11 +168,7 @@ export async function apiClient<T>(endpoint: string, options: RequestInit = {}):
     let errMessage = `HTTP error ${res.status}`;
     try {
       const errData = await res.json();
-      errMessage =
-        errData?.error?.message ||
-        errData?.detail ||
-        errData?.message ||
-        `HTTP error ${res.status}`;
+      errMessage = extractErrorMessage(errData, `HTTP error ${res.status}`);
     } catch {
       // response body wasn't JSON
     }
