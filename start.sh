@@ -146,7 +146,7 @@ case "${COMMAND}" in
         init_env
         if [ "${SKIP_INSTALL}" != "true" ]; then
             install_localai_engine
-            ensure_cpu_parakeet_backend "${LOCALAI_EXEC:-}"
+            install_parakeet_backend "${LOCALAI_EXEC:-}"
         fi
         sync_env_from_template
         migrate_env_hostnames

@@ -327,6 +327,76 @@ ensure_cpu_parakeet_backend() {
     fi
 }
 
+# Install native parakeet-cpp backend (libparakeet.so / libparakeet.dylib) for the current platform
+install_parakeet_backend() {
+    local localai_bin="${1:-${LOCALAI_EXEC:-}}"
+    local detected=""
+    detected="$(detect_parakeet_backend 2>/dev/null || true)"
+    if [ -n "${detected}" ]; then
+        log_ok "Parakeet backend already installed at ${detected}"
+        return 0
+    fi
+
+    if [ -z "${localai_bin}" ]; then
+        localai_bin="$(command -v local-ai 2>/dev/null || true)"
+    fi
+    if [ -z "${localai_bin}" ] || [ ! -x "${localai_bin}" ]; then
+        log_warn "LocalAI binary unavailable; cannot auto-install parakeet-cpp backend."
+        return 0
+    fi
+
+    local os_name arch_name
+    os_name="$(uname -s 2>/dev/null || echo "${PLATFORM:-linux}")"
+    arch_name="$(uname -m 2>/dev/null || echo "x86_64")"
+    mkdir -p "${ROOT_DIR}/backends"
+
+    case "${os_name}-${arch_name}" in
+        Linux-*)
+            if command -v nvidia-smi >/dev/null 2>&1; then
+                log_info "Installing CUDA parakeet-cpp backend for Linux GPU host..."
+                LOCALAI_BACKENDS_PATH="${ROOT_DIR}/backends" \
+                    "${localai_bin}" backends install cuda12-parakeet-cpp >/dev/null 2>&1 || \
+                LOCALAI_BACKENDS_PATH="${ROOT_DIR}/backends" \
+                    "${localai_bin}" backends install cuda13-parakeet-cpp >/dev/null 2>&1 || \
+                LOCALAI_BACKENDS_PATH="${ROOT_DIR}/backends" \
+                    "${localai_bin}" backends install localai@parakeet-cpp >/dev/null 2>&1 || \
+                LOCALAI_FORCE_META_BACKEND_CAPABILITY=cpu \
+                LOCALAI_BACKENDS_PATH="${ROOT_DIR}/backends" \
+                    "${localai_bin}" backends install cpu-parakeet-cpp >/dev/null 2>&1 || \
+                    log_warn "Automated CUDA parakeet-cpp backend install failed; install manually if native streaming STT is needed."
+            else
+                ensure_cpu_parakeet_backend "${localai_bin}"
+                return 0
+            fi
+            ;;
+        Darwin-arm64)
+            log_info "Installing Metal parakeet-cpp backend for Apple Silicon..."
+            LOCALAI_BACKENDS_PATH="${ROOT_DIR}/backends" \
+                "${localai_bin}" backends install metal-parakeet-cpp >/dev/null 2>&1 || \
+            LOCALAI_BACKENDS_PATH="${ROOT_DIR}/backends" \
+                "${localai_bin}" backends install localai@parakeet-cpp >/dev/null 2>&1 || \
+                log_warn "Automated Metal parakeet-cpp backend install failed."
+            ;;
+        Darwin-x86_64)
+            log_info "Installing CPU parakeet-cpp backend for Intel macOS..."
+            LOCALAI_BACKENDS_PATH="${ROOT_DIR}/backends" \
+                "${localai_bin}" backends install cpu-parakeet-cpp >/dev/null 2>&1 || \
+            LOCALAI_BACKENDS_PATH="${ROOT_DIR}/backends" \
+                "${localai_bin}" backends install localai@parakeet-cpp >/dev/null 2>&1 || \
+                log_warn "Automated CPU parakeet-cpp backend install failed."
+            ;;
+        *)
+            log_warn "Unsupported platform ${os_name}-${arch_name} for parakeet-cpp backend."
+            return 1
+            ;;
+    esac
+
+    detected="$(detect_parakeet_backend 2>/dev/null || true)"
+    if [ -n "${detected}" ]; then
+        log_ok "Parakeet backend installed at ${detected}"
+    fi
+}
+
 # 5. Setup LocalAI binary
 install_localai_engine() {
     # Check if system-wide local-ai binary is present and valid
@@ -334,19 +404,19 @@ install_localai_engine() {
         LOCALAI_EXEC="$(command -v local-ai)"
         LOCALAI_MODELS_PATH="${ROOT_DIR}/models"
         log_ok "Using system LocalAI binary at ${LOCALAI_EXEC}"
-        ensure_cpu_parakeet_backend "${LOCALAI_EXEC}"
+        install_parakeet_backend "${LOCALAI_EXEC}"
         return 0
     elif [ -x "${HOME}/.local/bin/local-ai" ] && is_valid_binary "${HOME}/.local/bin/local-ai"; then
         LOCALAI_EXEC="${HOME}/.local/bin/local-ai"
         LOCALAI_MODELS_PATH="${ROOT_DIR}/models"
         log_ok "Using user LocalAI binary at ${LOCALAI_EXEC}"
-        ensure_cpu_parakeet_backend "${LOCALAI_EXEC}"
+        install_parakeet_backend "${LOCALAI_EXEC}"
         return 0
     elif [ -x "/usr/local/bin/local-ai" ] && is_valid_binary "/usr/local/bin/local-ai"; then
         LOCALAI_EXEC="/usr/local/bin/local-ai"
         LOCALAI_MODELS_PATH="${ROOT_DIR}/models"
         log_ok "Using system LocalAI binary at ${LOCALAI_EXEC}"
-        ensure_cpu_parakeet_backend "${LOCALAI_EXEC}"
+        install_parakeet_backend "${LOCALAI_EXEC}"
         return 0
     fi
 
@@ -355,7 +425,7 @@ install_localai_engine() {
         LOCALAI_EXEC="${ROOT_DIR}/../LocalAI/local-ai"
         LOCALAI_MODELS_PATH="${ROOT_DIR}/../LocalAI/models"
         log_ok "Using resident LocalAI binary at ${LOCALAI_EXEC}"
-        ensure_cpu_parakeet_backend "${LOCALAI_EXEC}"
+        install_parakeet_backend "${LOCALAI_EXEC}"
         return 0
     fi
 
