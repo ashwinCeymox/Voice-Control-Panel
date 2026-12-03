@@ -53,6 +53,7 @@ def _ensure_cuda_paths() -> None:
 _ensure_cuda_paths()
 
 import asyncio
+from contextlib import asynccontextmanager
 import hmac
 import ipaddress
 import json
@@ -101,8 +102,6 @@ try:
     logging.getLogger().addHandler(_fh)
 except Exception:
     pass
-
-app = FastAPI(title="Native Streaming STT Service", version="2.0.0")
 
 # Runtime state (injectable in unit tests via monkeypatch)
 active_sessions: Dict[str, Dict[str, Any]] = {}
@@ -164,7 +163,6 @@ def _discover_cache_aware_models() -> list[dict[str, str]]:
     return found
 
 
-@app.on_event("startup")
 async def startup_event() -> None:
     global scheduler, engine, _engine_startup_status, _engine_startup_error
     logger.info("=== Streaming Bridge Startup ===")
@@ -237,7 +235,6 @@ async def startup_event() -> None:
     logger.info("Native Streaming STT Service started on port %d", settings.STREAMING_BRIDGE_PORT)
 
 
-@app.on_event("shutdown")
 async def shutdown_event() -> None:
     global scheduler, engine
     if scheduler:
@@ -245,6 +242,22 @@ async def shutdown_event() -> None:
     if engine:
         await engine.close()
     active_sessions.clear()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await startup_event()
+    try:
+        yield
+    finally:
+        await shutdown_event()
+
+
+app = FastAPI(
+    title="Native Streaming STT Service",
+    version="2.0.0",
+    lifespan=lifespan,
+)
 
 
 def verify_loopback(client_host: Optional[str]) -> bool:
