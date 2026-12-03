@@ -350,8 +350,24 @@ class ParakeetNativeEngine(StreamingEngine):
         async with self._lock:
             self._model_path = model_path
             self._default_language = language
-            await self._ensure_worker_started()
-            await self._send_load_raw(model_path)
+            logger.info("engine.load: step 1 — _ensure_worker_started()")
+            try:
+                await self._ensure_worker_started()
+                logger.info(
+                    "engine.load: step 1 done — worker PID=%s",
+                    self._proc.pid if self._proc else None,
+                )
+            except BaseException as exc:
+                logger.error("engine.load: step 1 FAILED — %s: %s", type(exc).__name__, exc)
+                raise
+
+            logger.info("engine.load: step 2 — _send_load_raw('%s')", model_path)
+            try:
+                await self._send_load_raw(model_path)
+                logger.info("engine.load: step 2 done — model loaded")
+            except BaseException as exc:
+                logger.error("engine.load: step 2 FAILED — %s: %s", type(exc).__name__, exc)
+                raise
 
     async def open_stream(self, language: str = "en") -> str:
         async with self._lock:

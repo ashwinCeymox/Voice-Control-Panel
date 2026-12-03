@@ -211,19 +211,35 @@ async def startup_event() -> None:
 
         if target is not None:
             logger.info("Auto-loading default Parakeet model '%s' (%s)...", target["id"], target["model_path"])
+            for _h in logging.getLogger().handlers:
+                _h.flush()
             try:
                 _resolved_model_cache[target["id"]] = target["model_path"]
-                await engine.load(target["model_path"])
+                logger.info("  -> Calling engine.load('%s')...", target["model_path"])
+                for _h in logging.getLogger().handlers:
+                    _h.flush()
+                await asyncio.wait_for(engine.load(target["model_path"]), timeout=60.0)
                 _engine_startup_status = "ready"
                 _engine_startup_error = None
                 h = engine.health()
                 logger.info("Engine started: ready=%s, worker_pid=%s", h.get("ready"), h.get("worker_pid"))
-            except Exception as load_exc:
+            except asyncio.CancelledError:
                 _engine_startup_status = "load_failed"
-                _engine_startup_error = str(load_exc)
+                _engine_startup_error = "Auto-load was cancelled"
+                logger.error("Auto-load of Parakeet model '%s' was cancelled (CancelledError)", target["id"])
+            except asyncio.TimeoutError:
+                _engine_startup_status = "load_failed"
+                _engine_startup_error = "Auto-load timed out after 60s"
+                logger.error("Auto-load of Parakeet model '%s' timed out after 60s", target["id"])
+            except BaseException as load_exc:
+                if isinstance(load_exc, KeyboardInterrupt):
+                    raise
+                _engine_startup_status = "load_failed"
+                _engine_startup_error = f"{type(load_exc).__name__}: {load_exc}"
                 logger.error(
-                    "Auto-load of Parakeet model '%s' failed on startup: %s",
+                    "Auto-load of Parakeet model '%s' failed with %s: %s",
                     target["id"],
+                    type(load_exc).__name__,
                     load_exc,
                     exc_info=True,
                 )

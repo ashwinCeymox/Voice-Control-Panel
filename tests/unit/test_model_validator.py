@@ -682,6 +682,45 @@ async def test_preflight_auto_loads_parakeet_on_bridge_when_not_ready():
 
 
 @pytest.mark.asyncio
+async def test_bridge_startup_catches_base_exception_and_stays_alive(tmp_path: Path):
+    """startup_event() catches SystemExit/CancelledError/TimeoutError during auto-load and keeps bridge alive."""
+    import asyncio
+    from unittest.mock import MagicMock
+    from app.core.config import settings
+    from services.streaming_bridge import server as bridge_server
+
+    sub = tmp_path / "parakeet-cpp"
+    sub.mkdir()
+    (sub / "nemotron-3.5-asr-streaming-0.6b.gguf").write_bytes(b"GGUF")
+    (tmp_path / "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b.yaml").write_text(
+        "name: parakeet-cpp-nemotron-3.5-asr-streaming-0.6b\nbackend: parakeet-cpp\nparameters:\n  model: parakeet-cpp/nemotron-3.5-asr-streaming-0.6b.gguf\n",
+        encoding="utf-8",
+    )
+
+    for exc in (SystemExit(2), asyncio.TimeoutError(), asyncio.CancelledError()):
+        fake_engine = MagicMock()
+        fake_engine.health.return_value = {"engine": "ParakeetNativeEngine", "ready": False, "worker_pid": None}
+        fake_engine.load = AsyncMock(side_effect=exc)
+        fake_engine.close = AsyncMock()
+
+        with (
+            patch.object(settings, "LOCALAI_MODELS_PATH", str(tmp_path)),
+            patch.object(settings, "STREAMING_BRIDGE_INTERNAL_TOKEN", "bridge-secret"),
+            patch.object(bridge_server, "engine", fake_engine),
+        ):
+            await bridge_server.startup_event()
+            try:
+                assert bridge_server._engine_startup_status == "load_failed"
+                assert bridge_server._engine_startup_error is not None
+                client = TestClient(bridge_server.app)
+                h = client.get("/health").json()
+                assert h["engine"]["status"] == "load_failed"
+                assert "startup_error" in h["engine"]
+            finally:
+                await bridge_server.shutdown_event()
+
+
+@pytest.mark.asyncio
 async def test_crispasr_model_classified_as_batch_with_runtime(tmp_path: Path):
     from unittest.mock import MagicMock
     from app.services.model_registry import ModelRegistryService
