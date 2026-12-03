@@ -556,6 +556,45 @@ def test_unknown_parakeet_defaults_to_batch():
     assert is_native_parakeet_eligible("parakeet-cpp-some-new-model-v4") is False
 
 
+def test_gallery_shows_parakeet_with_backend_warning_when_lib_missing():
+    """Gallery listing still returns parakeet-cpp models with backend_available=False when libparakeet.so is missing."""
+    from unittest.mock import MagicMock
+    from app.core.config import settings
+    from app.main import app
+    from app.services.model_validator import model_validator
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = [
+        {
+            "name": "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b",
+            "description": "Parakeet streaming ASR",
+            "tags": ["stt", "asr"],
+        }
+    ]
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.get.return_value = mock_resp
+
+    with (
+        patch.object(settings, "LOCALAI_API_KEY", None),
+        patch.object(settings, "ADMIN_API_KEY", "admin-shared-key"),
+        patch("app.api.gallery.httpx.AsyncClient", return_value=mock_client),
+        patch.object(model_validator, "_check_library", new=AsyncMock(return_value=False)),
+    ):
+        client = TestClient(app)
+        resp = client.get(
+            "/v1/gallery/models",
+            headers={"Authorization": "Bearer admin-shared-key"},
+        )
+        assert resp.status_code == 200
+        models = resp.json()["models"]
+        parakeet = [m for m in models if "parakeet-cpp-nemotron-3.5-asr-streaming-0.6b" in m["id"]]
+        assert len(parakeet) == 1
+        assert parakeet[0]["backend_available"] is False
+        assert "./start.sh install" in (parakeet[0].get("install_warning") or "")
+
+
 @pytest.mark.asyncio
 async def test_crispasr_model_classified_as_batch_with_runtime(tmp_path: Path):
     from unittest.mock import MagicMock

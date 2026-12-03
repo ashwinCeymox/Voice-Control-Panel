@@ -109,6 +109,8 @@ class ValidationResult:
     recommended_runtime: Optional[str] = None
     decoder_type: Optional[str] = None
     streaming_eligible: Optional[bool] = None
+    backend_available: bool = True
+    install_warning: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -123,6 +125,8 @@ class ValidationResult:
             "recommended_runtime": self.recommended_runtime,
             "decoder_type": self.decoder_type,
             "streaming_eligible": self.streaming_eligible,
+            "backend_available": self.backend_available,
+            "install_warning": self.install_warning,
         }
 
 
@@ -403,10 +407,17 @@ class ModelValidator:
             })
 
         # 2. Required shared libraries check
+        backend_available = True
+        install_warning: Optional[str] = None
         for lib in reqs.get("required_libs", []):
             lib_ok = await self._check_library(lib)
             if not lib_ok:
-                msg = f"Required native library '{lib}' not found on host for backend '{backend}'"
+                backend_available = False
+                msg = (
+                    f"Required native library '{lib}' not found on host for backend '{backend}'. "
+                    f"To install {backend} models, run './start.sh install' first to set up the native backend."
+                )
+                install_warning = msg
                 errors.append(msg)
                 checks.append({"name": f"library:{lib}", "passed": False, "detail": msg})
             else:
@@ -437,7 +448,23 @@ class ModelValidator:
             warnings=warnings,
             errors=errors,
             recommended_runtime=reqs.get("runtime_name"),
+            backend_available=backend_available,
+            install_warning=install_warning,
         )
+
+    async def check_backend_available(self, backend: str) -> tuple[bool, Optional[str]]:
+        """Check if required native libraries for a backend exist on host."""
+        norm = self._normalize_backend(backend)
+        reqs = BACKEND_REQUIREMENTS.get(norm)
+        if not reqs:
+            return True, None
+        for lib in reqs.get("required_libs", []):
+            if not await self._check_library(lib):
+                return (
+                    False,
+                    f"Backend '{norm}' requires native library '{lib}'. Run './start.sh install' to set up the native backend.",
+                )
+        return True, None
 
     async def validate_post_install(
         self,

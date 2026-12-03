@@ -656,6 +656,14 @@ export const ModelsRegistry: React.FC = () => {
 
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       {getFitBadge(model.fit_score)}
+                      {model.backend_available === false && (
+                        <span
+                          className="px-2 py-0.5 rounded text-[11px] font-medium bg-amber-500/10 text-amber-300 border border-amber-500/30"
+                          title={model.install_warning || "Native backend library not installed. Run './start.sh install' first."}
+                        >
+                          Backend Required
+                        </span>
+                      )}
                       <span className="text-[11px] font-mono text-slate-500">
                         RAM: ~{model.ram_required_mb} MB
                       </span>

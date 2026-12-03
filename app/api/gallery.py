@@ -1487,6 +1487,24 @@ async def _list_gallery_models_impl(
             )
         ]
 
+    # Annotate backend availability (never hide models from gallery browsing)
+    try:
+        from app.services.model_validator import model_validator
+
+        backend_cache: Dict[str, tuple[bool, Optional[str]]] = {}
+        for r in results:
+            inferred = model_validator._extract_backend(
+                r.get("id", ""),
+                gallery_meta=r,
+            )
+            if inferred not in backend_cache:
+                backend_cache[inferred] = await model_validator.check_backend_available(inferred)
+            avail, warn = backend_cache[inferred]
+            r["backend_available"] = avail
+            r["install_warning"] = warn
+    except Exception:
+        pass
+
     results.sort(key=sort_key, reverse=True)
     return {"models": results}
 

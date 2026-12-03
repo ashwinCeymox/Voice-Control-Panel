@@ -251,6 +251,8 @@ export interface GalleryModel {
   tags?: string[];
   installed?: boolean;
   install_status?: 'installed' | 'installing' | 'incomplete' | 'failed' | 'not_installed';
+  backend_available?: boolean;
+  install_warning?: string | null;
   fits_budget: boolean;
   fit_score: number;
 }
