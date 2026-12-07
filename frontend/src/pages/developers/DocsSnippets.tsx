@@ -1,9 +1,20 @@
 import React, { useState, useEffect } from 'react';
-import { Copy, Check, Play, Code2, Cpu, Volume2 } from 'lucide-react';
+import { Copy, Check, Play, Code2, Cpu, Volume2, Activity, Layers } from 'lucide-react';
 import { fetchAdminJson, getAdminHeaders } from './api';
 
-type EndpointId = 'llm_chat' | 'stt_batch' | 'stt_stream' | 'tts_stream' | 'voice_stream';
+type EndpointId =
+  | 'llm_chat'
+  | 'tts_stream'
+  | 'voices_kokoro'
+  | 'stt_batch'
+  | 'stt_stream'
+  | 'voice_stream'
+  | 'models_registry'
+  | 'health_system';
 type LangId = 'python' | 'curl' | 'javascript' | 'openai';
+type ModelsSubEndpoint = '/v1/models' | '/v1/models/stt' | '/v1/capabilities' | '/v1/models/installed';
+type VoicesSubEndpoint = '/v1/voices' | '/v1/tts/models' | '/v1/voices/{id}/preview';
+type HealthSubEndpoint = '/health/live' | '/health/ready' | '/resources' | '/metrics';
 
 interface InstalledModel {
   id: string;
@@ -39,6 +50,28 @@ export const DocsSnippets: React.FC = () => {
   const [copied, setCopied] = useState<boolean>(false);
   const [testing, setTesting] = useState<boolean>(false);
   const [testOutput, setTestOutput] = useState<string | null>(null);
+  const [testMeta, setTestMeta] = useState<{ status: number; elapsedMs: number } | null>(null);
+  const [previewAudioUrl, setPreviewAudioUrl] = useState<string | null>(null);
+
+  // Sub-endpoint selectors and filters for new tabs
+  const [modelsSubEndpoint, setModelsSubEndpoint] = useState<ModelsSubEndpoint>('/v1/models/stt');
+  const [filterTask, setFilterTask] = useState<string>('');
+  const [filterKind, setFilterKind] = useState<string>('');
+  const [filterBackend, setFilterBackend] = useState<string>('');
+
+  const [voicesSubEndpoint, setVoicesSubEndpoint] = useState<VoicesSubEndpoint>('/v1/voices');
+  const [previewVoiceId, setPreviewVoiceId] = useState<string>('af_heart');
+
+  const [healthSubEndpoint, setHealthSubEndpoint] = useState<HealthSubEndpoint>('/health/ready');
+
+  const selectEndpointTab = (next: EndpointId) => {
+    setEndpoint(next);
+    if (next !== 'llm_chat' && lang === 'openai') {
+      setLang('python');
+    }
+    setTestOutput(null);
+    setTestMeta(null);
+  };
 
   useEffect(() => {
     // Load dashboard base url from server
@@ -66,6 +99,9 @@ export const DocsSnippets: React.FC = () => {
 
   // Load endpoint-specific models from the unified model registry
   useEffect(() => {
+    if (endpoint === 'models_registry' || endpoint === 'voices_kokoro' || endpoint === 'health_system') {
+      return;
+    }
     let query = '';
     if (endpoint === 'llm_chat' || endpoint === 'voice_stream') {
       query = '?task=llm&available=true';
@@ -127,6 +163,60 @@ export const DocsSnippets: React.FC = () => {
       return clean.replace(/^https:\/\//, 'wss://');
     }
     return clean.replace(/^http:\/\//, 'ws://');
+  };
+
+  const buildModelsPath = (): string => {
+    if (modelsSubEndpoint !== '/v1/models') return modelsSubEndpoint;
+    const params = new URLSearchParams();
+    if (filterTask) params.set('task', filterTask);
+    if (filterKind) params.set('kind', filterKind);
+    if (filterBackend.trim()) params.set('backend', filterBackend.trim());
+    const qs = params.toString();
+    return qs ? `/v1/models?${qs}` : '/v1/models';
+  };
+
+  const pcmToWavBlob = (pcmBuffer: ArrayBuffer, sampleRate = 24000): Blob => {
+    const pcmBytes = new Uint8Array(pcmBuffer);
+    const wavHeader = new ArrayBuffer(44);
+    const view = new DataView(wavHeader);
+    const writeStr = (offset: number, s: string) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + pcmBytes.byteLength, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, pcmBytes.byteLength, true);
+    return new Blob([wavHeader, pcmBytes], { type: 'audio/wav' });
+  };
+
+  const playPcm24k = async (pcmBuffer: ArrayBuffer): Promise<void> => {
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx({ sampleRate: 24000 });
+      const int16 = new Int16Array(pcmBuffer);
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) {
+        float32[i] = int16[i] / 32768.0;
+      }
+      const audioBuf = ctx.createBuffer(1, float32.length, 24000);
+      audioBuf.getChannelData(0).set(float32);
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(ctx.destination);
+      src.start();
+    } catch {
+      // Browser autoplay policy or unsupported AudioContext; <audio> element still works
+    }
   };
 
   // Generate code snippet text
@@ -362,6 +452,153 @@ ws.onmessage = (event) => {
 };`;
     }
 
+    if (endpoint === 'models_registry') {
+      const targetPath = buildModelsPath();
+      if (lang === 'python') {
+        return `import httpx
+
+url = "${bUrl}${targetPath}"
+headers = {"Authorization": f"Bearer ${key}"}
+
+r = httpx.get(url, headers=headers, timeout=15)
+r.raise_for_status()
+print(r.json())`;
+      }
+      if (lang === 'curl') {
+        return `# Selected endpoint
+curl -s -H "Authorization: Bearer ${key}" \\
+  "${bUrl}${targetPath}" | python3 -m json.tool
+
+# List all STT models
+curl -s -H "Authorization: Bearer ${key}" \\
+  "${bUrl}/v1/models/stt" | python3 -m json.tool
+
+# Platform capabilities
+curl -s -H "Authorization: Bearer ${key}" \\
+  "${bUrl}/v1/capabilities" | python3 -m json.tool`;
+      }
+      if (lang === 'javascript') {
+        return `const res = await fetch("${bUrl}${targetPath}", {
+  headers: { "Authorization": "Bearer ${key}" },
+});
+const data = await res.json();
+console.log("Models Registry:", data);`;
+      }
+    }
+
+    if (endpoint === 'voices_kokoro') {
+      const vid = previewVoiceId.trim() || 'af_heart';
+      if (voicesSubEndpoint === '/v1/voices/{id}/preview') {
+        if (lang === 'python') {
+          return `import httpx
+
+url = "${bUrl}/v1/voices/${vid}/preview"
+headers = {"Authorization": f"Bearer ${key}"}
+
+r = httpx.post(url, headers=headers, timeout=30)
+r.raise_for_status()
+with open("preview.pcm", "wb") as f:
+    f.write(r.content)
+print(f"Saved {len(r.content)} bytes (24 kHz s16le mono PCM)")`;
+        }
+        if (lang === 'curl') {
+          return `curl -s -X POST -H "Authorization: Bearer ${key}" \\
+  "${bUrl}/v1/voices/${vid}/preview" --output preview.pcm`;
+        }
+        if (lang === 'javascript') {
+          return `const audioRes = await fetch("${bUrl}/v1/voices/${vid}/preview", {
+  method: "POST",
+  headers: { "Authorization": "Bearer ${key}" },
+});
+const buffer = await audioRes.arrayBuffer();
+const int16 = new Int16Array(buffer);
+const float32 = Float32Array.from(int16, (s) => s / 32768.0);
+const audioCtx = new AudioContext({ sampleRate: 24000 });
+const audioBuf = audioCtx.createBuffer(1, float32.length, 24000);
+audioBuf.getChannelData(0).set(float32);
+const src = audioCtx.createBufferSource();
+src.buffer = audioBuf;
+src.connect(audioCtx.destination);
+src.start();`;
+        }
+      }
+
+      if (lang === 'python') {
+        return `import httpx
+
+url = "${bUrl}${voicesSubEndpoint}"
+headers = {"Authorization": f"Bearer ${key}"}
+
+r = httpx.get(url, headers=headers, timeout=15)
+r.raise_for_status()
+data = r.json()
+for v in data.get("voices", data.get("models", [])):
+    print(v)`;
+      }
+      if (lang === 'curl') {
+        return `# List all Kokoro voices
+curl -s -H "Authorization: Bearer ${key}" \\
+  "${bUrl}/v1/voices" | python3 -m json.tool
+
+# List TTS models
+curl -s -H "Authorization: Bearer ${key}" \\
+  "${bUrl}/v1/tts/models" | python3 -m json.tool
+
+# Preview a voice (returns 24 kHz s16le PCM)
+curl -s -X POST -H "Authorization: Bearer ${key}" \\
+  "${bUrl}/v1/voices/${vid}/preview" --output preview.pcm`;
+      }
+      if (lang === 'javascript') {
+        return `const res = await fetch("${bUrl}${voicesSubEndpoint}", {
+  headers: { "Authorization": "Bearer ${key}" },
+});
+const data = await res.json();
+console.log("Voices / TTS Models:", data);`;
+      }
+    }
+
+    if (endpoint === 'health_system') {
+      const needsAuth = healthSubEndpoint === '/resources';
+      if (lang === 'python') {
+        return needsAuth
+          ? `import httpx
+
+r = httpx.get(
+    "${bUrl}/resources",
+    headers={"Authorization": f"Bearer ${key}"},
+    timeout=15,
+)
+r.raise_for_status()
+print(r.json())`
+          : `import httpx
+
+# No auth required for health & metrics endpoints
+r = httpx.get("${bUrl}${healthSubEndpoint}", timeout=10)
+r.raise_for_status()
+print(r.json() if "json" in r.headers.get("content-type", "") else r.text)`;
+      }
+      if (lang === 'curl') {
+        return `# Health & Metrics (no auth)
+curl -s "${bUrl}/health/ready" | python3 -m json.tool
+curl -s "${bUrl}/health/live" | python3 -m json.tool
+curl -s "${bUrl}/metrics" | head -20
+
+# Host CPU/RAM/GPU resources (admin)
+curl -s -H "Authorization: Bearer ${key}" \\
+  "${bUrl}/resources" | python3 -m json.tool`;
+      }
+      if (lang === 'javascript') {
+        return needsAuth
+          ? `const res = await fetch("${bUrl}/resources", {
+  headers: { "Authorization": "Bearer ${key}" },
+});
+console.log(await res.json());`
+          : `const res = await fetch("${bUrl}${healthSubEndpoint}");
+const text = await res.text();
+console.log(text);`;
+      }
+    }
+
     return '# Snippet template ready';
   };
 
@@ -374,7 +611,13 @@ ws.onmessage = (event) => {
   const handleTryIt = async () => {
     setTesting(true);
     setTestOutput(null);
+    setTestMeta(null);
+    if (previewAudioUrl) {
+      URL.revokeObjectURL(previewAudioUrl);
+      setPreviewAudioUrl(null);
+    }
 
+    const startedAt = performance.now();
     try {
       if (endpoint === 'llm_chat') {
         const res = await fetch('/v1/chat/completions', {
@@ -386,6 +629,7 @@ ws.onmessage = (event) => {
             stream: false,
           }),
         });
+        setTestMeta({ status: res.status, elapsedMs: Math.round(performance.now() - startedAt) });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           setTestOutput(`Error (HTTP ${res.status}): ${data.detail || data.error?.message || JSON.stringify(data)}`);
@@ -401,6 +645,7 @@ ws.onmessage = (event) => {
             model_id: selectedModel,
           }),
         });
+        setTestMeta({ status: res.status, elapsedMs: Math.round(performance.now() - startedAt) });
         if (!res.ok) {
           const errData = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
           setTestOutput(`Error (HTTP ${res.status}): ${errData.detail || JSON.stringify(errData)}`);
@@ -408,6 +653,46 @@ ws.onmessage = (event) => {
         }
         const buf = await res.arrayBuffer();
         setTestOutput(`Success! Received ${buf.byteLength} bytes of 24 kHz 16-bit PCM mono audio.`);
+      } else if (endpoint === 'models_registry') {
+        const path = buildModelsPath();
+        const res = await fetch(path, { headers: getAdminHeaders() });
+        setTestMeta({ status: res.status, elapsedMs: Math.round(performance.now() - startedAt) });
+        const data = await res.json().catch(() => ({}));
+        setTestOutput(JSON.stringify(data, null, 2));
+      } else if (endpoint === 'voices_kokoro') {
+        if (voicesSubEndpoint === '/v1/voices/{id}/preview') {
+          const vid = encodeURIComponent(previewVoiceId.trim() || 'af_heart');
+          const res = await fetch(`/v1/voices/${vid}/preview`, {
+            method: 'POST',
+            headers: getAdminHeaders(),
+          });
+          setTestMeta({ status: res.status, elapsedMs: Math.round(performance.now() - startedAt) });
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+            setTestOutput(`Error (HTTP ${res.status}): ${errData.detail || JSON.stringify(errData)}`);
+            return;
+          }
+          const buf = await res.arrayBuffer();
+          const wavBlob = pcmToWavBlob(buf, 24000);
+          setPreviewAudioUrl(URL.createObjectURL(wavBlob));
+          void playPcm24k(buf);
+          setTestOutput(`Playing preview for "${previewVoiceId || 'af_heart'}" (${buf.byteLength} bytes, 24 kHz s16le mono PCM).`);
+        } else {
+          const res = await fetch(voicesSubEndpoint, { headers: getAdminHeaders() });
+          setTestMeta({ status: res.status, elapsedMs: Math.round(performance.now() - startedAt) });
+          const data = await res.json().catch(() => ({}));
+          setTestOutput(JSON.stringify(data, null, 2));
+        }
+      } else if (endpoint === 'health_system') {
+        const headers = healthSubEndpoint === '/resources' ? getAdminHeaders() : undefined;
+        const res = await fetch(healthSubEndpoint, { headers });
+        setTestMeta({ status: res.status, elapsedMs: Math.round(performance.now() - startedAt) });
+        const text = await res.text();
+        try {
+          setTestOutput(JSON.stringify(JSON.parse(text), null, 2));
+        } catch {
+          setTestOutput(text);
+        }
       } else if (endpoint === 'stt_batch') {
         setTestOutput('STT Batch requires uploading a WAV file. Use curl or Python snippet with your audio file.');
       } else {
@@ -435,71 +720,163 @@ ws.onmessage = (event) => {
 
       {/* Endpoint Selector Tabs */}
       <div className="flex bg-slate-950 border border-slate-800 rounded-xl p-1 overflow-x-auto text-xs font-medium">
-        <button
-          onClick={() => setEndpoint('llm_chat')}
-          className={`flex-1 py-2 px-3 rounded-lg whitespace-nowrap transition-all ${
-            endpoint === 'llm_chat' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          LLM Chat (Streaming)
-        </button>
-        <button
-          onClick={() => setEndpoint('tts_stream')}
-          className={`flex-1 py-2 px-3 rounded-lg whitespace-nowrap transition-all ${
-            endpoint === 'tts_stream' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          TTS Audio Stream
-        </button>
-        <button
-          onClick={() => setEndpoint('stt_batch')}
-          className={`flex-1 py-2 px-3 rounded-lg whitespace-nowrap transition-all ${
-            endpoint === 'stt_batch' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          STT Batch
-        </button>
-        <button
-          onClick={() => setEndpoint('stt_stream')}
-          className={`flex-1 py-2 px-3 rounded-lg whitespace-nowrap transition-all ${
-            endpoint === 'stt_stream' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          STT Stream (WS)
-        </button>
-        <button
-          onClick={() => setEndpoint('voice_stream')}
-          className={`flex-1 py-2 px-3 rounded-lg whitespace-nowrap transition-all ${
-            endpoint === 'voice_stream' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          Voice Pipeline (WS)
-        </button>
+        {(
+          [
+            ['llm_chat', 'LLM Chat (Streaming)'],
+            ['tts_stream', 'TTS Audio Stream'],
+            ['voices_kokoro', 'Voices (Kokoro)'],
+            ['stt_batch', 'STT Batch'],
+            ['stt_stream', 'STT Stream (WS)'],
+            ['voice_stream', 'Voice Pipeline (WS)'],
+            ['models_registry', 'Models & Registry'],
+            ['health_system', 'Health & System'],
+          ] as [EndpointId, string][]
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            onClick={() => selectEndpointTab(id)}
+            className={`flex-1 py-2 px-3 rounded-lg whitespace-nowrap transition-all ${
+              endpoint === id ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
       {/* Controls Bar: Model, Voice, Language & Key Customization */}
       <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
         <div className="flex flex-wrap items-center gap-4">
-          {/* Model picker */}
-          <div className="flex items-center gap-2">
-            <Cpu className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="text-slate-400 font-medium">Model:</span>
-            <select
-              value={selectedModel}
-              onChange={(e) => setSelectedModel(e.target.value)}
-              className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 outline-none font-mono"
-            >
-              {models.length === 0 ? (
-                <option value="">No models available for this task</option>
-              ) : (
-                models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name} {m.kind ? `(${m.kind})` : ''}
-                  </option>
-                ))
+          {/* Model picker (for LLM / TTS Stream / STT / Voice Pipeline) */}
+          {endpoint !== 'models_registry' && endpoint !== 'voices_kokoro' && endpoint !== 'health_system' && (
+            <div className="flex items-center gap-2">
+              <Cpu className="w-3.5 h-3.5 text-indigo-400" />
+              <span className="text-slate-400 font-medium">Model:</span>
+              <select
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
+                className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 outline-none font-mono"
+              >
+                {models.length === 0 ? (
+                  <option value="">No models available for this task</option>
+                ) : (
+                  models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} {m.kind ? `(${m.kind})` : ''}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+          )}
+
+          {/* Models & Registry endpoint selector + filters */}
+          {endpoint === 'models_registry' && (
+            <>
+              <div className="flex items-center gap-2">
+                <Layers className="w-3.5 h-3.5 text-indigo-400" />
+                <span className="text-slate-400 font-medium">Endpoint:</span>
+                <select
+                  value={modelsSubEndpoint}
+                  onChange={(e) => setModelsSubEndpoint(e.target.value as ModelsSubEndpoint)}
+                  className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 outline-none font-mono"
+                >
+                  <option value="/v1/models">/v1/models</option>
+                  <option value="/v1/models/stt">/v1/models/stt</option>
+                  <option value="/v1/capabilities">/v1/capabilities</option>
+                  <option value="/v1/models/installed">/v1/models/installed</option>
+                </select>
+              </div>
+              {modelsSubEndpoint === '/v1/models' && (
+                <>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-400 font-medium">task:</span>
+                    <select
+                      value={filterTask}
+                      onChange={(e) => setFilterTask(e.target.value)}
+                      className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-slate-200 outline-none font-mono"
+                    >
+                      <option value="">all</option>
+                      <option value="stt">stt</option>
+                      <option value="tts">tts</option>
+                      <option value="llm">llm</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-400 font-medium">kind:</span>
+                    <select
+                      value={filterKind}
+                      onChange={(e) => setFilterKind(e.target.value)}
+                      className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-slate-200 outline-none font-mono"
+                    >
+                      <option value="">all</option>
+                      <option value="streaming">streaming</option>
+                      <option value="batch">batch</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-400 font-medium">backend:</span>
+                    <input
+                      type="text"
+                      value={filterBackend}
+                      onChange={(e) => setFilterBackend(e.target.value)}
+                      placeholder="parakeet-cpp"
+                      className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 text-slate-300 font-mono text-[11px] w-28 outline-none"
+                    />
+                  </div>
+                </>
               )}
-            </select>
-          </div>
+            </>
+          )}
+
+          {/* Voices (Kokoro) endpoint selector + preview voice_id */}
+          {endpoint === 'voices_kokoro' && (
+            <>
+              <div className="flex items-center gap-2">
+                <Volume2 className="w-3.5 h-3.5 text-indigo-400" />
+                <span className="text-slate-400 font-medium">Endpoint:</span>
+                <select
+                  value={voicesSubEndpoint}
+                  onChange={(e) => setVoicesSubEndpoint(e.target.value as VoicesSubEndpoint)}
+                  className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 outline-none font-mono"
+                >
+                  <option value="/v1/voices">/v1/voices</option>
+                  <option value="/v1/tts/models">/v1/tts/models</option>
+                  <option value="/v1/voices/{id}/preview">/v1/voices/{'{id}'}/preview</option>
+                </select>
+              </div>
+              {voicesSubEndpoint === '/v1/voices/{id}/preview' && (
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-400 font-medium">voice_id:</span>
+                  <input
+                    type="text"
+                    value={previewVoiceId}
+                    onChange={(e) => setPreviewVoiceId(e.target.value)}
+                    placeholder="af_heart"
+                    className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-300 font-mono text-[11px] w-28 outline-none"
+                  />
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Health & System endpoint selector */}
+          {endpoint === 'health_system' && (
+            <div className="flex items-center gap-2">
+              <Activity className="w-3.5 h-3.5 text-indigo-400" />
+              <span className="text-slate-400 font-medium">Endpoint:</span>
+              <select
+                value={healthSubEndpoint}
+                onChange={(e) => setHealthSubEndpoint(e.target.value as HealthSubEndpoint)}
+                className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 outline-none font-mono"
+              >
+                <option value="/health/live">/health/live</option>
+                <option value="/health/ready">/health/ready</option>
+                <option value="/resources">/resources</option>
+                <option value="/metrics">/metrics</option>
+              </select>
+            </div>
+          )}
 
           {/* Voice picker for TTS */}
           {endpoint === 'tts_stream' && (
@@ -624,14 +1001,40 @@ ws.onmessage = (event) => {
       {testOutput && (
         <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2 text-xs">
           <div className="flex items-center justify-between text-slate-400 font-semibold">
-            <span>Execution Response</span>
-            <button onClick={() => setTestOutput(null)} className="text-[10px] text-slate-500 hover:text-slate-300">
+            <div className="flex items-center gap-2">
+              <span>Execution Response</span>
+              {testMeta && (
+                <span className={`font-mono text-[10px] px-2 py-0.5 rounded border ${
+                  testMeta.status >= 200 && testMeta.status < 300
+                    ? 'text-emerald-400 border-emerald-500/30 bg-emerald-500/10'
+                    : 'text-amber-400 border-amber-500/30 bg-amber-500/10'
+                }`}>
+                  HTTP {testMeta.status} · {testMeta.elapsedMs} ms
+                </span>
+              )}
+            </div>
+            <button
+              onClick={() => {
+                setTestOutput(null);
+                setTestMeta(null);
+                if (previewAudioUrl) {
+                  URL.revokeObjectURL(previewAudioUrl);
+                  setPreviewAudioUrl(null);
+                }
+              }}
+              className="text-[10px] text-slate-500 hover:text-slate-300"
+            >
               Clear
             </button>
           </div>
           <pre className="p-3 bg-slate-900 border border-slate-800 rounded-lg font-mono text-slate-300 overflow-x-auto text-[11px]">
             {testOutput}
           </pre>
+          {previewAudioUrl && (
+            <div className="pt-1">
+              <audio controls src={previewAudioUrl} className="w-full h-9" />
+            </div>
+          )}
         </div>
       )}
 
