@@ -25,7 +25,7 @@ def _ensure_cuda_paths() -> None:
     for pattern in (
         os.path.join(root, "backends", "*parakeet*", "lib"),
         os.path.join(root, "backends", "*parakeet*"),
-        os.path.join(os.path.dirname(root), "LocalAI", "backends", "*parakeet*", "lib"),
+        os.path.join(root, "LocalAI", "backends", "*parakeet*", "lib"),
     ):
         for d in sorted(glob.glob(pattern)):
             if os.path.isdir(d) and d not in extra_paths:
@@ -93,15 +93,27 @@ from services.streaming_bridge.scheduler.bridge_scheduler import (
     PauseBufferOverflowError,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+# --- FIX #2: Proper logging hierarchy, no duplicate handlers ---
+# Configure the bridge logger directly instead of polluting the root logger.
 logger = logging.getLogger("streaming_bridge_server")
+logger.setLevel(logging.INFO)
+
+# Console handler (stdout)
+_console_handler = logging.StreamHandler()
+_console_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+logger.addHandler(_console_handler)
+
+# File handler (optional, best-effort)
 try:
     os.makedirs("logs", exist_ok=True)
-    _fh = logging.FileHandler(os.path.join("logs", "streaming-bridge.log"))
-    _fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-    logging.getLogger().addHandler(_fh)
+    _file_handler = logging.FileHandler(os.path.join("logs", "streaming-bridge.log"))
+    _file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    logger.addHandler(_file_handler)
 except Exception:
     pass
+
+# Prevent propagation to root logger (which may have its own handlers)
+logger.propagate = False
 
 # Runtime state (injectable in unit tests via monkeypatch)
 active_sessions: Dict[str, Dict[str, Any]] = {}
@@ -141,6 +153,7 @@ def _discover_cache_aware_models() -> list[dict[str, str]]:
     models_dir = Path(str(getattr(settings, "LOCALAI_MODELS_PATH", None) or "models"))
     found: list[dict[str, str]] = []
     if not models_dir.is_dir():
+        logger.warning("Models directory '%s' does not exist or is not a directory", models_dir)
         return found
 
     for yp in sorted(models_dir.glob("*.yaml")):
@@ -153,12 +166,23 @@ def _discover_cache_aware_models() -> list[dict[str, str]]:
             continue
         if "parakeet" not in mid.lower() and "parakeet-cpp" not in yaml_txt.lower():
             continue
-        if not is_cache_aware_streaming_model(mid, yaml_text=yaml_txt):
+
+        # --- FIX #3: per-model try-except so one bad model can't crash all discovery ---
+        try:
+            if not is_cache_aware_streaming_model(mid, yaml_text=yaml_txt):
+                logger.debug("Model '%s' is not cache-aware streaming, skipping", mid)
+                continue
+        except Exception as cls_exc:
+            logger.warning("Cache-aware classification failed for '%s': %s", mid, cls_exc)
             continue
+
+        # --- FIX #1: log resolution errors instead of silently swallowing ---
         try:
             gguf = resolve_streaming_model_gguf(mid, models_dir=models_dir)
             found.append({"id": mid, "model_path": gguf})
-        except ModelResolutionError:
+            logger.info("  Discovered model '%s' -> %s", mid, gguf)
+        except ModelResolutionError as mre:
+            logger.warning("Model '%s' passed cache-aware check but GGUF resolution failed: %s", mid, mre)
             continue
     return found
 
@@ -211,12 +235,12 @@ async def startup_event() -> None:
 
         if target is not None:
             logger.info("Auto-loading default Parakeet model '%s' (%s)...", target["id"], target["model_path"])
-            for _h in logging.getLogger().handlers:
+            for _h in logger.handlers:
                 _h.flush()
             try:
                 _resolved_model_cache[target["id"]] = target["model_path"]
                 logger.info("  -> Calling engine.load('%s')...", target["model_path"])
-                for _h in logging.getLogger().handlers:
+                for _h in logger.handlers:
                     _h.flush()
                 await asyncio.wait_for(engine.load(target["model_path"]), timeout=60.0)
                 _engine_startup_status = "ready"

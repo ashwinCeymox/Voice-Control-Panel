@@ -166,9 +166,10 @@ class ModelValidator:
                 return norm
 
         low = (model_id or "").lower()
+        # --- FIX #2 & #3: deduplicated checks, added plain "parakeet" fallback ---
         if any(k in low for k in ("embed", "bge", "rerank")):
             return "llama-cpp"
-        if "parakeet-cpp" in low or "nemotron" in low:
+        if "parakeet" in low or "nemotron" in low:
             return "parakeet-cpp"
         if "nemo" in low:
             return "nemo-speech-cpp"
@@ -178,7 +179,7 @@ class ModelValidator:
             return "whisper-cpp"
         if "kokoro" in low or "piper" in low:
             return "kokoro-tts"
-        if any(k in low for k in ("llama", "qwen", "mistral", "gemma", "embed", "bge", "rerank")):
+        if any(k in low for k in ("llama", "qwen", "mistral", "gemma", "instruct", "chat")):
             return "llama-cpp"
         return "unknown"
 
@@ -328,6 +329,12 @@ class ModelValidator:
         models_dir: Path,
         extensions: List[str],
     ) -> List[str]:
+        """Locate model weight files on disk by explicit YAML path or slug-based search.
+
+        --- FIX #1: normalize path separators so subdirectory layouts
+        (e.g. models/parakeet-cpp/realtime_eou_120m-v1-f16.gguf) match
+        a model_id like parakeet-cpp-realtime_eou_120m-v1.
+        """
         found: List[str] = []
         if not models_dir.exists():
             return found
@@ -345,7 +352,17 @@ class ModelValidator:
             slug = model_id.lower().replace(":", "-").replace("/", "-")
             for ext in extensions:
                 for p in models_dir.rglob(f"*{ext}"):
-                    if p.is_file() and (slug in p.name.lower() or model_id.lower() in str(p).lower()):
+                    if not p.is_file():
+                        continue
+                    # Check 1: slug matches the filename directly
+                    if slug in p.name.lower():
+                        found.append(str(p))
+                        continue
+                    # Check 2: normalize the full path (replace os.sep with -)
+                    # so "models/parakeet-cpp/realtime..." matches slug
+                    # "parakeet-cpp-realtime..."
+                    normalised_path = str(p).lower().replace(os.sep, "-")
+                    if slug in normalised_path:
                         found.append(str(p))
 
         return found
@@ -423,7 +440,7 @@ class ModelValidator:
             else:
                 checks.append({"name": f"library:{lib}", "passed": True, "detail": f"Found {lib}"})
 
-        # 3. Runtime port availability check (warning if offline pre-download, except native bridge check)
+        # 3. Runtime port availability check (warning if offline pre-download)
         port = reqs.get("runtime_port")
         if port:
             port_ok = await self._check_runtime_port(int(port))
@@ -576,11 +593,23 @@ class ModelValidator:
                 checks.append({"name": "decoder_architecture", "passed": False, "detail": msg})
             else:
                 streaming_eligible = True
+                # --- FIX #4: warn when decoder type is undetected ---
                 if decoder_type:
                     checks.append({
                         "name": "decoder_architecture",
                         "passed": True,
                         "detail": f"Decoder '{decoder_type}' supported for native streaming",
+                    })
+                else:
+                    msg = (
+                        "Decoder type could not be detected from model ID or YAML. "
+                        "Assuming streaming-eligible based on cache-aware classification."
+                    )
+                    warnings.append(msg)
+                    checks.append({
+                        "name": "decoder_architecture",
+                        "passed": True,
+                        "detail": msg,
                     })
 
         return ValidationResult(
