@@ -124,6 +124,27 @@ async def list_models(
         raise
 
 
+@router.get("/models/stt", summary="List all STT models")
+async def list_stt_models_endpoint(
+    user: str = Depends(require_api_key),
+) -> Dict[str, Any]:
+    """List available speech-to-text models aggregated across Parakeet, Sherpa-ONNX, and LocalAI."""
+    from app.services.model_aggregator import list_stt_models
+
+    models = await list_stt_models()
+    return {"models": models, "total": len(models)}
+
+
+@router.get("/capabilities", summary="Get platform capabilities")
+async def get_capabilities_endpoint(
+    user: str = Depends(require_api_key),
+) -> Dict[str, Any]:
+    """Return platform STT, TTS, audio format, and endpoint capabilities."""
+    from app.services.model_aggregator import get_capabilities
+
+    return await get_capabilities()
+
+
 @router.get("/admin/models")
 async def list_admin_models(
     admin: ApiKeyRecord = Depends(require_admin_key),

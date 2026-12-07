@@ -168,6 +168,9 @@ async def get_voices(
                 "gender": gender,
                 "language": meta["language"],
                 "engine": target_engine,
+                "backend": "kokoro" if "kokoro" in target_engine.lower() else target_engine,
+                "sample_rate": 24000,
+                "endpoint": "POST /v1/text-to-speech/{voice_id}/stream",
                 "source": source,
                 "settings": {"speed": v.settings.speed if v.settings else 1.0},
             }
