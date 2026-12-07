@@ -499,11 +499,12 @@ async def websocket_stream(
                 and os.environ.get("STREAMING_BRIDGE_REQUIRE_CALIBRATION", "false").lower() != "true"
             ):
                 logger.warning(
-                    "No calibration file for '%s'; allowing stream with default admitted_streams=1 (%s)",
+                    "No calibration file for '%s'; allowing stream with default admitted_streams=%d (%s)",
                     model,
+                    settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS,
                     calib_reason,
                 )
-                calib_data = {"admitted_streams": 1}
+                calib_data = {"admitted_streams": settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS}
             else:
                 await send_event({
                     "type": "error",
