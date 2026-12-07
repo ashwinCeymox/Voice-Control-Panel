@@ -1,6 +1,11 @@
 """
-Streaming STT Provider Client connecting to the internal streaming engine (sherpa-onnx Zipformer).
+Streaming STT Provider Client connecting to the internal streaming engine.
 Implements STTProvider.stream() for live partial captioning and low-latency audio commit.
+
+Supports three backends:
+  1. Parakeet native bridge (:8089) — cache-aware streaming via ws_stream_native
+  2. LocalAI SSE — batch-over-SSE for LocalAI-hosted models
+  3. Sherpa-ONNX WebSocket — zipformer streaming via dedicated WS service
 """
 
 import asyncio
@@ -38,6 +43,10 @@ class StreamingSTTClient(STTProvider):
         self.ws_url = ws_url or settings.STREAMING_STT_WS_URL
         self.timeout = timeout or settings.STREAMING_STT_TIMEOUT_SECONDS
 
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
     def is_localai_model(self, model: Optional[str]) -> bool:
         """Check if model is served by LocalAI rather than Sherpa."""
         if not model:
@@ -66,6 +75,37 @@ class StreamingSTTClient(STTProvider):
         ):
             return True
         return False
+
+    def _should_use_native_bridge(self, model: str, spec: Optional[Dict[str, Any]] = None) -> bool:
+        """Unified check: should this model route to the native Parakeet bridge?
+
+        Used by BOTH preflight() and stream() so routing decisions are always
+        consistent.  Checks registry spec first, then falls back to runtime
+        eligibility (native_service_enabled + is_native_parakeet_eligible).
+        """
+        from app.services.streaming_bridge_client import (
+            is_native_parakeet_eligible,
+            native_service_enabled,
+        )
+
+        # 1. Registry says so explicitly
+        if spec and spec.get("streaming_backend") == "parakeet_native":
+            return True
+
+        # 2. Spec has ws_stream_native transport with parakeet backend
+        if spec and "ws_stream_native" in spec.get("transports", []):
+            if spec.get("streaming_backend") == "parakeet_native":
+                return True
+
+        # 3. Runtime eligibility fallback (matches preflight logic)
+        if native_service_enabled() and is_native_parakeet_eligible(model):
+            return True
+
+        return False
+
+    # ------------------------------------------------------------------
+    # Health / Discovery
+    # ------------------------------------------------------------------
 
     async def get_health(self) -> Dict[str, Any]:
         """Check health status of the internal streaming service."""
@@ -107,19 +147,19 @@ class StreamingSTTClient(STTProvider):
 
         return models
 
+    # ------------------------------------------------------------------
+    # Preflight
+    # ------------------------------------------------------------------
+
     async def preflight(self, model: str) -> Dict[str, Any]:
         """Verify service is running and requested model is loaded/available."""
         from app.services.model_registry import model_registry
-        from app.services.streaming_bridge_client import (
-            is_native_parakeet_eligible,
-            load_model_on_bridge,
-            native_service_enabled,
-        )
+        from app.services.streaming_bridge_client import load_model_on_bridge
 
         spec = await model_registry.get_model_streaming_spec(model)
-        if spec.get("streaming_backend") == "parakeet_native" or (
-            native_service_enabled() and is_native_parakeet_eligible(model)
-        ):
+
+        # --- Path 1: Native Parakeet bridge (:8089) ---
+        if self._should_use_native_bridge(model, spec):
             bridge_url = getattr(settings, "STREAMING_BRIDGE_URL", "http://127.0.0.1:8089").rstrip("/")
             try:
                 async with httpx.AsyncClient(timeout=3.0) as client:
@@ -135,15 +175,8 @@ class StreamingSTTClient(STTProvider):
                 raise StreamingUnavailableError(f"Parakeet native bridge (:8089) unreachable: {e}")
             raise StreamingUnavailableError("Parakeet native bridge (:8089) returned non-200 health")
 
+        # --- Path 2: LocalAI engine ---
         if self.is_localai_model(model):
-            alias_map = {
-                "parakeet-cpp-realtime_eou_120m-v1": "parakeet-cpp-realtime-scene",
-                "parakeet-cpp-realtime_eou_120m-v1-f16": "parakeet-cpp-realtime-scene",
-                "parakeet-eou": "parakeet-cpp-realtime-scene",
-                "realtime_eou_120m-v1": "parakeet-cpp-realtime-scene",
-                "realtime_eou_120m-v1-f16": "parakeet-cpp-realtime-scene",
-            }
-            req_norm = alias_map.get(model.lower(), model.lower())
             try:
                 async with httpx.AsyncClient(timeout=3.0) as client:
                     headers = {}
@@ -152,6 +185,7 @@ class StreamingSTTClient(STTProvider):
                     resp = await client.get(f"{settings.LOCALAI_BASE_URL.rstrip('/')}/v1/models", headers=headers)
                     if resp.status_code == 200:
                         loaded_models = [m.get("id", "").lower() for m in resp.json().get("data", [])]
+                        req_norm = model.lower()
                         if req_norm in loaded_models or any(req_norm in m or m in req_norm for m in loaded_models):
                             return {"status": "ready", "model": model, "engine": "localai"}
             except Exception as e:
@@ -163,6 +197,7 @@ class StreamingSTTClient(STTProvider):
                 status_code=404,
             )
 
+        # --- Path 3: Sherpa-ONNX streaming service ---
         health = await self.get_health()
         if health.get("status") not in ("ready", "healthy"):
             raise StreamingUnavailableError(
@@ -186,6 +221,10 @@ class StreamingSTTClient(STTProvider):
             )
         return {"status": "ready", "model": model, "health": health}
 
+    # ------------------------------------------------------------------
+    # Stream — main router
+    # ------------------------------------------------------------------
+
     async def stream(
         self,
         audio_stream: AsyncGenerator[bytes, None],
@@ -204,20 +243,24 @@ class StreamingSTTClient(STTProvider):
         if target_lang == "auto":
             target_lang = "en"
 
-        # Routing strictly by registry metadata (transports + streaming_backend), never model-name strings
         from app.services.model_registry import model_registry
-        from app.services.streaming_bridge_client import native_service_enabled, stream_via_bridge
+        from app.services.streaming_bridge_client import stream_via_bridge
 
         spec = await model_registry.get_model_streaming_spec(target_model)
         transports = spec.get("transports", [])
         streaming_backend = spec.get("streaming_backend")
 
-        # 1. ws_stream_native: route to configured native engine backend
+        # --- FIX: Use the same routing logic as preflight() ---
+        # Previously stream() only checked spec transports, while preflight()
+        # also checked native_service_enabled + is_native_parakeet_eligible.
+        # This caused preflight to say "ready" but stream to skip the bridge.
+        if self._should_use_native_bridge(target_model, spec):
+            async for evt in stream_via_bridge(audio_stream, target_model, target_lang, self.timeout):
+                yield evt
+            return
+
+        # 1. ws_stream_native: route to configured native engine backend (non-parakeet)
         if "ws_stream_native" in transports:
-            if streaming_backend == "parakeet_native":
-                async for evt in stream_via_bridge(audio_stream, target_model, target_lang, self.timeout):
-                    yield evt
-                return
             if streaming_backend == "sherpa" or (
                 not self.is_localai_model(target_model)
                 and "parakeet" not in target_model.lower()
@@ -269,7 +312,8 @@ class StreamingSTTClient(STTProvider):
             }
             return
 
-        # 3. If flag is off, preserve platform behavior identically
+        # 3. If native bridge is off, preserve platform behavior identically
+        from app.services.streaming_bridge_client import native_service_enabled
         if not native_service_enabled():
             if self.is_localai_model(target_model):
                 async for evt in self._stream_localai(audio_stream, target_model, target_lang):
@@ -285,6 +329,10 @@ class StreamingSTTClient(STTProvider):
             details=f"Model '{target_model}' has no active streaming transport (transports: {transports})",
             status_code=404,
         )
+
+    # ------------------------------------------------------------------
+    # LocalAI SSE adapter
+    # ------------------------------------------------------------------
 
     async def _stream_localai(
         self,
@@ -446,6 +494,10 @@ class StreamingSTTClient(STTProvider):
                 "audio_seconds": round(audio_duration, 2),
                 "latency_ms": round((time.time() - decode_start_t) * 1000.0, 2),
             }
+
+    # ------------------------------------------------------------------
+    # Sherpa-ONNX WebSocket
+    # ------------------------------------------------------------------
 
     async def _stream_sherpa(
         self,
@@ -631,6 +683,10 @@ class StreamingSTTClient(STTProvider):
         except asyncio.TimeoutError:
             logger.error("Streaming STT request timed out after %ss", self.timeout)
             raise ProviderTimeoutError("Streaming STT")
+
+    # ------------------------------------------------------------------
+    # Batch-over-stream
+    # ------------------------------------------------------------------
 
     async def transcribe(
         self,
