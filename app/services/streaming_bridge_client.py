@@ -430,8 +430,11 @@ async def stream_via_bridge(
                     if evt.get("type") in ("transcript.completed", "error"):
                         break
 
-            await ws.send(json.dumps({"type": "audio.commit"}))
-            await asyncio.wait_for(stop_event.wait(), timeout=timeout)
+            try:
+                await ws.send(json.dumps({"type": "audio.commit"}))
+                await asyncio.wait_for(stop_event.wait(), timeout=timeout)
+            except Exception as commit_err:
+                logger.debug("audio.commit / stop_event wait ended: %s", commit_err)
 
             while not event_queue.empty():
                 evt = event_queue.get_nowait()
@@ -451,12 +454,15 @@ async def stream_via_bridge(
         logger.debug("Streaming WebSocket closed: %s", cc)
     finally:
         if ws is not None:
-            try:
-                if not ws.closed:
+            if not getattr(ws, "closed", False):
+                try:
                     await ws.send(json.dumps({"type": "stream.cancel"}))
+                except Exception:
+                    pass
+                try:
                     await ws.close()
-            except Exception:
-                pass
+                except Exception:
+                    pass
 
 
 def _map_bridge_event(raw_evt: Dict[str, Any], default_model: str) -> Optional[Dict[str, Any]]:

@@ -31,7 +31,8 @@ from services.streaming_bridge.engines.base import (
     pcm16_to_float32,
 )
 
-logger = logging.getLogger("parakeet_native_engine")
+logger = logging.getLogger("streaming_bridge_server.parakeet_native")
+logger.setLevel(logging.DEBUG)  # Temporarily DEBUG to diagnose feed() C-API output
 
 DEFAULT_EXPECTED_ABI = 11
 
@@ -405,7 +406,7 @@ class ParakeetNativeEngine(StreamingEngine):
             res = resp.get("result") or {}
             delta = str(res.get("text", ""))
             state.accumulated_text = join_transcript_parts(state.accumulated_text, delta)
-            return EngineChunkResult(
+            result = EngineChunkResult(
                 text_delta=delta,
                 accumulated_text=state.accumulated_text,
                 eou=bool(res.get("eou", 0)),
@@ -414,6 +415,16 @@ class ParakeetNativeEngine(StreamingEngine):
                 events=list(res.get("events") or []),
                 frame_sec=float(res.get("frame_sec", 0.08)),
             )
+            logger.debug(
+                "feed() chunk_size=%d, samples=%d, text_delta='%s', accumulated='%s', eou=%s, eob=%s",
+                len(pcm16_bytes),
+                len(samples),
+                result.text_delta,
+                result.accumulated_text,
+                result.eou,
+                result.eob,
+            )
+            return result
 
     async def finalize(self, stream_id: str) -> EngineFinalResult:
         async with self._lock:
@@ -425,6 +436,14 @@ class ParakeetNativeEngine(StreamingEngine):
                 res = resp.get("result") or {}
                 tail = str(res.get("text", ""))
                 full_text = join_transcript_parts(state.accumulated_text, tail)
+                logger.info(
+                    "finalize() stream_id=%s, tail='%s', full_text='%s', eou=%s, eob=%s",
+                    stream_id,
+                    tail,
+                    full_text,
+                    bool(res.get("eou", 0)),
+                    bool(res.get("eob", 0)),
+                )
                 return EngineFinalResult(
                     tail_text=tail,
                     full_text=full_text,
