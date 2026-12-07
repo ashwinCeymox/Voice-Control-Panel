@@ -397,6 +397,38 @@ install_parakeet_backend() {
     fi
 }
 
+# Download default cache-aware parakeet-cpp STT model(s) via LocalAI CLI (idempotent)
+install_parakeet_stt_models() {
+    local localai_bin="${1:-${LOCALAI_EXEC:-}}"
+    if [ -z "${localai_bin}" ]; then
+        localai_bin="$(command -v local-ai 2>/dev/null || true)"
+    fi
+    if [ -z "${localai_bin}" ] || [ ! -x "${localai_bin}" ]; then
+        return 0
+    fi
+
+    local detected=""
+    detected="$(detect_parakeet_backend 2>/dev/null || true)"
+    if [ -z "${detected}" ]; then
+        return 0
+    fi
+
+    mkdir -p "${ROOT_DIR}/models/parakeet-cpp"
+    if [ -f "${ROOT_DIR}/models/parakeet-cpp-realtime_eou_120m-v1.yaml" ] || \
+       [ -f "${ROOT_DIR}/models/parakeet-cpp-nemotron-3.5-asr-streaming-0.6b.yaml" ]; then
+        log_ok "Default parakeet-cpp streaming model already present in models/"
+        return 0
+    fi
+
+    log_info "Downloading default parakeet-cpp streaming STT model (parakeet-cpp-realtime_eou_120m-v1)..."
+    if LOCALAI_MODELS_PATH="${ROOT_DIR}/models" \
+        "${localai_bin}" models install parakeet-cpp-realtime_eou_120m-v1 >/dev/null 2>&1; then
+        log_ok "Parakeet-cpp streaming model installed to ${ROOT_DIR}/models/"
+    else
+        log_warn "Automated parakeet-cpp-realtime_eou_120m-v1 install failed; run 'LOCALAI_MODELS_PATH=./models local-ai models install parakeet-cpp-realtime_eou_120m-v1' if needed."
+    fi
+}
+
 # 5. Setup LocalAI binary
 install_localai_engine() {
     # Check if system-wide local-ai binary is present and valid
@@ -435,7 +467,7 @@ install_localai_engine() {
             LOCALAI_EXEC="${TOOLS_DIR}/localai/local-ai"
             LOCALAI_MODELS_PATH="${ROOT_DIR}/models"
             log_ok "Using installed LocalAI binary at ${LOCALAI_EXEC}"
-            ensure_cpu_parakeet_backend "${LOCALAI_EXEC}"
+            install_parakeet_backend "${LOCALAI_EXEC}"
             return 0
         else
             log_warn "Existing file at ${TOOLS_DIR}/localai/local-ai failed binary validation (e.g. 404 HTML text). Removing corrupted file..."
@@ -479,7 +511,7 @@ install_localai_engine() {
         if [ "${success}" = "true" ]; then
             LOCALAI_MODELS_PATH="${ROOT_DIR}/models"
             log_ok "LocalAI engine installed and verified at ${LOCALAI_EXEC}"
-            ensure_cpu_parakeet_backend "${LOCALAI_EXEC}"
+            install_parakeet_backend "${LOCALAI_EXEC}"
             return 0
         fi
 
@@ -647,7 +679,9 @@ run_installer() {
     install_python_env
     install_node_and_frontend
     install_localai_engine
+    install_parakeet_backend "${LOCALAI_EXEC:-}"
     install_local_tts_engine
     install_streaming_stt_model
+    install_parakeet_stt_models "${LOCALAI_EXEC:-}"
     log_ok "=== Installation Complete and Fully Verified ==="
 }
