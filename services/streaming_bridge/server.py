@@ -95,22 +95,25 @@ from services.streaming_bridge.scheduler.bridge_scheduler import (
 
 # --- FIX #2: Proper logging hierarchy, no duplicate handlers ---
 # Configure the bridge logger directly instead of polluting the root logger.
+# Guard: Uvicorn may import this module twice; without this check,
+# handlers are added to the same named logger twice -> duplicate lines.
 logger = logging.getLogger("streaming_bridge_server")
 logger.setLevel(logging.INFO)
 
-# Console handler (stdout)
-_console_handler = logging.StreamHandler()
-_console_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-logger.addHandler(_console_handler)
+if not logger.handlers:
+    # Console handler (stdout)
+    _console_handler = logging.StreamHandler()
+    _console_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    logger.addHandler(_console_handler)
 
-# File handler (optional, best-effort)
-try:
-    os.makedirs("logs", exist_ok=True)
-    _file_handler = logging.FileHandler(os.path.join("logs", "streaming-bridge.log"))
-    _file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-    logger.addHandler(_file_handler)
-except Exception:
-    pass
+    # File handler (optional, best-effort)
+    try:
+        os.makedirs("logs", exist_ok=True)
+        _file_handler = logging.FileHandler(os.path.join("logs", "streaming-bridge.log"))
+        _file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        logger.addHandler(_file_handler)
+    except Exception:
+        pass
 
 # Prevent propagation to root logger (which may have its own handlers)
 logger.propagate = False
@@ -525,19 +528,49 @@ async def websocket_stream(
         if active_engine is None:
             active_engine = _build_default_engine()
 
-        is_fake_engine = active_engine.health().get("engine") == "FakeStreamingEngine"
+        engine_name = active_engine.health().get("engine")
+        logger.info("Stream %s admitted: engine=%s model='%s'", stream_id, engine_name, model)
+
+        is_fake_engine = engine_name == "FakeStreamingEngine"
         if is_fake_engine:
             resolved_model_path = str(calib_data.get("model_path") or model)
+            logger.info("Stream %s using fake engine path: %s", stream_id, resolved_model_path)
         else:
-            resolved_model_path = _resolved_model_cache.get(model)
-            if not resolved_model_path:
+            cached_path = _resolved_model_cache.get(model)
+            if cached_path:
+                resolved_model_path = cached_path
+                logger.info("Stream %s model '%s' cache hit: %s", stream_id, model, resolved_model_path)
+            else:
                 resolved_model_path = resolve_streaming_model_gguf(model)
                 _resolved_model_cache[model] = resolved_model_path
+                logger.info("Stream %s model '%s' cache miss -> resolved: %s", stream_id, model, resolved_model_path)
 
         loaded_path = getattr(active_engine, "_model_path", None) or getattr(active_engine, "model_path", None)
-        if not active_engine.health().get("ready") or loaded_path != resolved_model_path:
+        engine_ready = bool(active_engine.health().get("ready"))
+        paths_match = loaded_path == resolved_model_path
+        logger.info(
+            "Stream %s engine check: ready=%s loaded_path=%r resolved_path=%r match=%s",
+            stream_id,
+            engine_ready,
+            loaded_path,
+            resolved_model_path,
+            paths_match,
+        )
+
+        if not engine_ready or not paths_match:
+            logger.info("Stream %s loading model '%s' (timeout=30s)...", stream_id, resolved_model_path)
             try:
-                await active_engine.load(resolved_model_path, language=language)
+                await asyncio.wait_for(
+                    active_engine.load(resolved_model_path, language=language),
+                    timeout=30.0,
+                )
+                logger.info("Stream %s model load complete", stream_id)
+            except asyncio.TimeoutError:
+                err_msg = f"Timed out loading model '{model}' from '{resolved_model_path}' after 30s"
+                logger.error("Stream %s MODEL_LOAD_TIMEOUT: %s", stream_id, err_msg)
+                await send_event({"type": "error", "code": "MODEL_LOAD_TIMEOUT", "message": err_msg})
+                await websocket.close(code=1011)
+                return
             except Exception as load_exc:
                 err_msg = f"Failed loading model '{model}' from '{resolved_model_path}': {load_exc}"
                 logger.error("Stream %s model load failed: %s", stream_id, err_msg)
@@ -545,7 +578,25 @@ async def websocket_stream(
                 await websocket.close(code=1011)
                 return
 
-        engine_stream_id = await active_engine.open_stream(language=language)
+        logger.info("Stream %s opening engine stream (lang=%s, timeout=15s)...", stream_id, language)
+        try:
+            engine_stream_id = await asyncio.wait_for(
+                active_engine.open_stream(language=language),
+                timeout=15.0,
+            )
+            logger.info("Stream %s engine stream opened: %s", stream_id, engine_stream_id)
+        except asyncio.TimeoutError:
+            err_msg = f"Timed out opening stream on engine for '{model}' after 15s"
+            logger.error("Stream %s ENGINE_STREAM_TIMEOUT: %s", stream_id, err_msg)
+            await send_event({"type": "error", "code": "ENGINE_STREAM_TIMEOUT", "message": err_msg})
+            await websocket.close(code=1011)
+            return
+        except Exception as open_exc:
+            err_msg = f"Failed opening stream on engine for '{model}': {open_exc}"
+            logger.error("Stream %s ENGINE_STREAM_FAILED: %s", stream_id, err_msg)
+            await send_event({"type": "error", "code": "ENGINE_STREAM_FAILED", "message": err_msg})
+            await websocket.close(code=1011)
+            return
 
         seq = 0
         segment_id = 0
@@ -606,7 +657,9 @@ async def websocket_stream(
             on_chunk=forward_chunk,
         )
 
+        logger.info("Stream %s registered with scheduler; sending stream.ready", stream_id)
         await send_event({"type": "stream.ready", "stream_id": stream_id})
+        logger.info("Stream %s entered audio receive loop", stream_id)
 
         while True:
             now = time.monotonic()
