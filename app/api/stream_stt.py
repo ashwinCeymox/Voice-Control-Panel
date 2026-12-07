@@ -372,6 +372,8 @@ async def audio_transcription_stream(
                 nonlocal total_audio_bytes
                 while True:
                     msg = await websocket.receive()
+                    if msg.get("type") == "websocket.disconnect":
+                        break
                     if "text" in msg:
                         data = json.loads(msg["text"])
                         msg_type = data.get("type")
