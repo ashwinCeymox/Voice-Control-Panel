@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { ReadyResponse } from '../types/api';
-import { getApiBase } from '../api/client';
+import { getApiBase, getAuthHeaders } from '../api/client';
 
 export function useHealth(pollIntervalMs = 5000) {
   const [health, setHealth] = useState<ReadyResponse | null>(null);
@@ -13,7 +13,10 @@ export function useHealth(pollIntervalMs = 5000) {
     async function checkHealth() {
       try {
         const base = getApiBase();
-        const res = await fetch(`${base}/health/ready`);
+        const res = await fetch(`${base}/health/ready`, {
+          headers: getAuthHeaders(),
+          credentials: 'include',
+        });
         if (!res.ok) throw new Error('Health check non-200');
         const data: ReadyResponse = await res.json();
         if (isMounted) {

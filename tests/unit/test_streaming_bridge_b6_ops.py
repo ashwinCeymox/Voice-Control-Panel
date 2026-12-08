@@ -30,7 +30,7 @@ async def test_health_ready_when_bridge_disabled():
 
         with patch("app.api.health.httpx.AsyncClient", return_value=mock_inner_client):
             async with AsyncClient(transport=transport, base_url="http://test") as client:
-                resp = await client.get("/health/ready")
+                resp = await client.get("/health/ready", headers={"Authorization": f"Bearer {settings.ADMIN_API_KEY}"})
                 assert resp.status_code == 200
                 data = resp.json()
                 assert "streaming_bridge" not in data["providers"]
@@ -70,7 +70,7 @@ async def test_health_ready_when_bridge_enabled_and_healthy():
 
         with patch("app.api.health.httpx.AsyncClient", return_value=mock_inner_client):
             async with AsyncClient(transport=transport, base_url="http://test") as client:
-                resp = await client.get("/health/ready")
+                resp = await client.get("/health/ready", headers={"Authorization": f"Bearer {settings.ADMIN_API_KEY}"})
                 assert resp.status_code == 200
                 data = resp.json()
                 assert "streaming_bridge" in data["providers"]
@@ -110,7 +110,7 @@ async def test_health_ready_when_bridge_down_never_marks_gateway_unhealthy():
 
         with patch("app.api.health.httpx.AsyncClient", return_value=mock_inner_client):
             async with AsyncClient(transport=transport, base_url="http://test") as client:
-                resp = await client.get("/health/ready")
+                resp = await client.get("/health/ready", headers={"Authorization": f"Bearer {settings.ADMIN_API_KEY}"})
                 assert resp.status_code == 200
                 data = resp.json()
                 assert "streaming_bridge" in data["providers"]
@@ -190,7 +190,7 @@ async def test_health_ready_when_native_flag_enabled():
 
         with patch("app.api.health.httpx.AsyncClient", return_value=mock_inner_client):
             async with AsyncClient(transport=transport, base_url="http://test") as client:
-                resp = await client.get("/health/ready")
+                resp = await client.get("/health/ready", headers={"Authorization": f"Bearer {settings.ADMIN_API_KEY}"})
                 assert resp.status_code == 200
                 data = resp.json()
                 assert data["providers"]["streaming_bridge"]["reachable"] is True

@@ -71,9 +71,14 @@ async def test_streaming_client_service_down_raises_sanitized_error():
 @pytest.mark.asyncio
 async def test_gateway_health_ready_includes_streaming_stt():
     """Verify GET /health/ready includes status of both LocalAI and Streaming STT."""
+    from app.core.config import settings
+
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/health/ready")
+        resp = await client.get(
+            "/health/ready",
+            headers={"Authorization": f"Bearer {settings.ADMIN_API_KEY}"},
+        )
         assert resp.status_code == 200
         data = resp.json()
         assert "streaming_stt" in data

@@ -45,8 +45,8 @@ MASKED_KEY = "***"
 ENDPOINTS = [
     # ── Health & System ──
     ("GET", "/health/live", False, "Liveness probe", None, None),
-    ("GET", "/health/ready", False, "Readiness probe — backend status", None, None),
-    ("GET", "/metrics", False, "Prometheus metrics", None, None),
+    ("GET", "/health/ready", True, "Readiness probe — backend status", None, None),
+    ("GET", "/metrics", True, "Prometheus metrics", None, None),
     ("GET", "/resources", True, "Host CPU/RAM/GPU resources (admin)", None, None),
 
     # ── Models & Capabilities ──

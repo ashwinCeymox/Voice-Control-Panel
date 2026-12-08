@@ -16,7 +16,7 @@ async def health_live():
 
 
 @router.get("/health/ready")
-async def health_ready():
+async def health_ready(user: str = Depends(require_api_key)):
     localai_ok = False
     localtts_ok = False
     streaming_stt_ok = False

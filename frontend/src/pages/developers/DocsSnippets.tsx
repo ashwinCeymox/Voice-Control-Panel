@@ -581,44 +581,45 @@ console.log(await res.json());`;
     }
 
     if (endpoint === 'health_system') {
-      const needsAuth = healthSubEndpoint === '/resources';
+      const needsAuth = healthSubEndpoint !== '/health/live';
       if (lang === 'python') {
         return needsAuth
           ? `import httpx
 
 r = httpx.get(
-    "${bUrl}/resources",
+    "${bUrl}${healthSubEndpoint}",
     headers={"Authorization": f"Bearer ${key}"},
     timeout=15,
 )
 r.raise_for_status()
-print(r.json())`
+print(r.json() if "json" in r.headers.get("content-type", "") else r.text)`
           : `import httpx
 
-# No auth required for health & metrics endpoints
-r = httpx.get("${bUrl}${healthSubEndpoint}", timeout=10)
+# No auth required for /health/live
+r = httpx.get("${bUrl}/health/live", timeout=10)
 r.raise_for_status()
-print(r.json() if "json" in r.headers.get("content-type", "") else r.text)`;
+print(r.json())`;
       }
       if (lang === 'curl') {
         if (needsAuth) {
+          if (healthSubEndpoint === '/metrics') {
+            return `curl -s -H "Authorization: Bearer ${key}" \\
+  "${bUrl}/metrics" | head -30`;
+          }
           return `curl -s -H "Authorization: Bearer ${key}" \\
-  "${bUrl}/resources" | python3 -m json.tool`;
+  "${bUrl}${healthSubEndpoint}" | python3 -m json.tool`;
         }
-        if (healthSubEndpoint === '/metrics') {
-          return `curl -s "${bUrl}/metrics" | head -30`;
-        }
-        return `curl -s "${bUrl}${healthSubEndpoint}" | python3 -m json.tool`;
+        return `curl -s "${bUrl}/health/live" | python3 -m json.tool`;
       }
       if (lang === 'javascript') {
         return needsAuth
-          ? `const res = await fetch("${bUrl}/resources", {
+          ? `const res = await fetch("${bUrl}${healthSubEndpoint}", {
   headers: { "Authorization": "Bearer ${key}" },
 });
-console.log(await res.json());`
-          : `const res = await fetch("${bUrl}${healthSubEndpoint}");
 const text = await res.text();
-console.log(text);`;
+console.log(text);`
+          : `const res = await fetch("${bUrl}/health/live");
+console.log(await res.json());`;
       }
     }
 
@@ -707,7 +708,7 @@ console.log(text);`;
           setTestOutput(JSON.stringify(data, null, 2));
         }
       } else if (endpoint === 'health_system') {
-        const headers = healthSubEndpoint === '/resources' ? getAdminHeaders() : undefined;
+        const headers = healthSubEndpoint !== '/health/live' ? getAdminHeaders() : undefined;
         const res = await fetch(healthSubEndpoint, { headers });
         setTestMeta({ status: res.status, elapsedMs: Math.round(performance.now() - startedAt) });
         const text = await res.text();

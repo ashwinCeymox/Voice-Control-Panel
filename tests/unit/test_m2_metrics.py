@@ -6,14 +6,33 @@ and standard Prometheus text rendering without external dependencies.
 
 from fastapi.testclient import TestClient
 
+from app.core.config import settings
 from app.main import app
 from app.services.metrics import metrics_collector
 
 
-def test_metrics_endpoint_returns_prometheus_format():
-    """GET /metrics returns HTTP 200 with text/plain Prometheus format."""
+def test_metrics_endpoint_requires_auth():
+    """GET /metrics rejects unauthenticated requests with 401."""
     client = TestClient(app)
     resp = client.get("/metrics")
+    assert resp.status_code == 401
+
+
+def test_health_live_public_and_ready_requires_auth():
+    """GET /health/live stays public; GET /health/ready requires auth."""
+    client = TestClient(app)
+    live_resp = client.get("/health/live")
+    assert live_resp.status_code == 200
+    assert live_resp.json() == {"status": "live"}
+
+    ready_unauth = client.get("/health/ready")
+    assert ready_unauth.status_code == 401
+
+
+def test_metrics_endpoint_returns_prometheus_format():
+    """GET /metrics returns HTTP 200 with text/plain Prometheus format when authenticated."""
+    client = TestClient(app)
+    resp = client.get("/metrics", headers={"Authorization": f"Bearer {settings.ADMIN_API_KEY}"})
     assert resp.status_code == 200
     assert "text/plain" in resp.headers["content-type"]
     body = resp.text
