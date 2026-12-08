@@ -26,7 +26,23 @@ interface InstalledModel {
 interface VoiceItem {
   id: string;
   name: string;
+  gender?: string;
+  language?: string;
 }
+
+const FALLBACK_KOKORO_VOICES: VoiceItem[] = [
+  { id: 'af_heart', name: 'Heart', gender: 'female', language: 'en' },
+  { id: 'af_bella', name: 'Bella', gender: 'female', language: 'en' },
+  { id: 'af_sarah', name: 'Sarah', gender: 'female', language: 'en' },
+  { id: 'af_nicole', name: 'Nicole', gender: 'female', language: 'en' },
+  { id: 'af_sky', name: 'Sky', gender: 'female', language: 'en' },
+  { id: 'am_adam', name: 'Adam', gender: 'male', language: 'en' },
+  { id: 'am_michael', name: 'Michael', gender: 'male', language: 'en' },
+  { id: 'bf_emma', name: 'Emma', gender: 'female', language: 'en-gb' },
+  { id: 'bf_isabella', name: 'Isabella', gender: 'female', language: 'en-gb' },
+  { id: 'bm_george', name: 'George', gender: 'male', language: 'en-gb' },
+  { id: 'bm_lewis', name: 'Lewis', gender: 'male', language: 'en-gb' },
+];
 
 export const DocsSnippets: React.FC = () => {
   const [endpoint, setEndpoint] = useState<EndpointId>('llm_chat');
@@ -134,27 +150,37 @@ export const DocsSnippets: React.FC = () => {
       .catch(() => {});
   }, [endpoint]);
 
-  // Load voices for chosen TTS engine (cascading engine -> voices)
+  // Load voices for chosen TTS engine or Voices (Kokoro) tab
   useEffect(() => {
-    if (endpoint !== 'tts_stream') return;
-    const engineQuery = selectedModel ? `?engine=${encodeURIComponent(selectedModel)}` : '';
+    if (endpoint !== 'tts_stream' && endpoint !== 'voices_kokoro') return;
+    const engineQuery =
+      endpoint === 'tts_stream' && selectedModel ? `?engine=${encodeURIComponent(selectedModel)}` : '';
     fetch(`/v1/voices${engineQuery}`, { headers: getAdminHeaders() })
       .then((r) => r.json())
       .then((data) => {
-        const vList = (data.voices || []).map((v: any) => ({
-          id: v.voice_id || v.id,
-          name: v.name || v.voice_id || v.id,
-        }));
+        const raw = data.voices || [];
+        const vList: VoiceItem[] =
+          raw.length > 0
+            ? raw.map((v: any) => ({
+                id: v.voice_id || v.id,
+                name: v.name || v.voice_id || v.id,
+                gender: v.gender,
+                language: v.language,
+              }))
+            : FALLBACK_KOKORO_VOICES;
         setVoices(vList);
         if (vList.length > 0) {
-          if (!vList.some((v: any) => v.id === selectedVoice)) {
+          if (!vList.some((v) => v.id === selectedVoice)) {
             setSelectedVoice(vList[0].id);
           }
-        } else {
-          setSelectedVoice('');
+          if (!vList.some((v) => v.id === previewVoiceId)) {
+            setPreviewVoiceId(vList[0].id);
+          }
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        setVoices(FALLBACK_KOKORO_VOICES);
+      });
   }, [endpoint, selectedModel]);
 
   const toWsUrl = (httpUrl: string): string => {
@@ -454,7 +480,26 @@ ws.onmessage = (event) => {
 
     if (endpoint === 'models_registry') {
       const targetPath = buildModelsPath();
+      const activeFilters: Record<string, string> = {};
+      if (modelsSubEndpoint === '/v1/models') {
+        if (filterTask) activeFilters.task = filterTask;
+        if (filterKind) activeFilters.kind = filterKind;
+        if (filterBackend.trim()) activeFilters.backend = filterBackend.trim();
+      }
+      const hasFilters = Object.keys(activeFilters).length > 0;
+
       if (lang === 'python') {
+        if (hasFilters) {
+          return `import httpx
+
+url = "${bUrl}/v1/models"
+headers = {"Authorization": f"Bearer ${key}"}
+params = ${JSON.stringify(activeFilters)}
+
+r = httpx.get(url, headers=headers, params=params, timeout=15)
+r.raise_for_status()
+print(r.json())`;
+        }
         return `import httpx
 
 url = "${bUrl}${targetPath}"
@@ -465,24 +510,21 @@ r.raise_for_status()
 print(r.json())`;
       }
       if (lang === 'curl') {
-        return `# Selected endpoint
-curl -s -H "Authorization: Bearer ${key}" \\
-  "${bUrl}${targetPath}" | python3 -m json.tool
-
-# List all STT models
-curl -s -H "Authorization: Bearer ${key}" \\
-  "${bUrl}/v1/models/stt" | python3 -m json.tool
-
-# Platform capabilities
-curl -s -H "Authorization: Bearer ${key}" \\
-  "${bUrl}/v1/capabilities" | python3 -m json.tool`;
+        return `curl -s -H "Authorization: Bearer ${key}" \\
+  "${bUrl}${targetPath}" | python3 -m json.tool`;
       }
       if (lang === 'javascript') {
+        if (hasFilters) {
+          return `const params = new URLSearchParams(${JSON.stringify(activeFilters)});
+const res = await fetch(\`${bUrl}/v1/models?\${params}\`, {
+  headers: { "Authorization": "Bearer ${key}" },
+});
+console.log(await res.json());`;
+        }
         return `const res = await fetch("${bUrl}${targetPath}", {
   headers: { "Authorization": "Bearer ${key}" },
 });
-const data = await res.json();
-console.log("Models Registry:", data);`;
+console.log(await res.json());`;
       }
     }
 
@@ -499,27 +541,20 @@ r = httpx.post(url, headers=headers, timeout=30)
 r.raise_for_status()
 with open("preview.pcm", "wb") as f:
     f.write(r.content)
-print(f"Saved {len(r.content)} bytes (24 kHz s16le mono PCM)")`;
+print(f"Saved {len(r.content)} bytes of 24kHz s16le PCM")`;
         }
         if (lang === 'curl') {
           return `curl -s -X POST -H "Authorization: Bearer ${key}" \\
-  "${bUrl}/v1/voices/${vid}/preview" --output preview.pcm`;
+  "${bUrl}/v1/voices/${vid}/preview" --output preview.pcm
+# Play: ffplay -f s16le -ar 24000 -ac 1 preview.pcm`;
         }
         if (lang === 'javascript') {
-          return `const audioRes = await fetch("${bUrl}/v1/voices/${vid}/preview", {
+          return `const res = await fetch("${bUrl}/v1/voices/${vid}/preview", {
   method: "POST",
   headers: { "Authorization": "Bearer ${key}" },
 });
-const buffer = await audioRes.arrayBuffer();
-const int16 = new Int16Array(buffer);
-const float32 = Float32Array.from(int16, (s) => s / 32768.0);
-const audioCtx = new AudioContext({ sampleRate: 24000 });
-const audioBuf = audioCtx.createBuffer(1, float32.length, 24000);
-audioBuf.getChannelData(0).set(float32);
-const src = audioCtx.createBufferSource();
-src.buffer = audioBuf;
-src.connect(audioCtx.destination);
-src.start();`;
+const pcm = await res.arrayBuffer();
+console.log(\`Received \${pcm.byteLength} bytes of 24kHz s16le PCM\`);`;
         }
       }
 
@@ -531,29 +566,17 @@ headers = {"Authorization": f"Bearer ${key}"}
 
 r = httpx.get(url, headers=headers, timeout=15)
 r.raise_for_status()
-data = r.json()
-for v in data.get("voices", data.get("models", [])):
-    print(v)`;
+print(r.json())`;
       }
       if (lang === 'curl') {
-        return `# List all Kokoro voices
-curl -s -H "Authorization: Bearer ${key}" \\
-  "${bUrl}/v1/voices" | python3 -m json.tool
-
-# List TTS models
-curl -s -H "Authorization: Bearer ${key}" \\
-  "${bUrl}/v1/tts/models" | python3 -m json.tool
-
-# Preview a voice (returns 24 kHz s16le PCM)
-curl -s -X POST -H "Authorization: Bearer ${key}" \\
-  "${bUrl}/v1/voices/${vid}/preview" --output preview.pcm`;
+        return `curl -s -H "Authorization: Bearer ${key}" \\
+  "${bUrl}${voicesSubEndpoint}" | python3 -m json.tool`;
       }
       if (lang === 'javascript') {
         return `const res = await fetch("${bUrl}${voicesSubEndpoint}", {
   headers: { "Authorization": "Bearer ${key}" },
 });
-const data = await res.json();
-console.log("Voices / TTS Models:", data);`;
+console.log(await res.json());`;
       }
     }
 
@@ -578,14 +601,14 @@ r.raise_for_status()
 print(r.json() if "json" in r.headers.get("content-type", "") else r.text)`;
       }
       if (lang === 'curl') {
-        return `# Health & Metrics (no auth)
-curl -s "${bUrl}/health/ready" | python3 -m json.tool
-curl -s "${bUrl}/health/live" | python3 -m json.tool
-curl -s "${bUrl}/metrics" | head -20
-
-# Host CPU/RAM/GPU resources (admin)
-curl -s -H "Authorization: Bearer ${key}" \\
+        if (needsAuth) {
+          return `curl -s -H "Authorization: Bearer ${key}" \\
   "${bUrl}/resources" | python3 -m json.tool`;
+        }
+        if (healthSubEndpoint === '/metrics') {
+          return `curl -s "${bUrl}/metrics" | head -30`;
+        }
+        return `curl -s "${bUrl}${healthSubEndpoint}" | python3 -m json.tool`;
       }
       if (lang === 'javascript') {
         return needsAuth
@@ -845,18 +868,20 @@ console.log(text);`;
                   <option value="/v1/voices/{id}/preview">/v1/voices/{'{id}'}/preview</option>
                 </select>
               </div>
-              {voicesSubEndpoint === '/v1/voices/{id}/preview' && (
-                <div className="flex items-center gap-2">
-                  <span className="text-slate-400 font-medium">voice_id:</span>
-                  <input
-                    type="text"
-                    value={previewVoiceId}
-                    onChange={(e) => setPreviewVoiceId(e.target.value)}
-                    placeholder="af_heart"
-                    className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-300 font-mono text-[11px] w-28 outline-none"
-                  />
-                </div>
-              )}
+              <div className="flex items-center gap-2">
+                <span className="text-slate-400 font-medium">voice_id:</span>
+                <select
+                  value={previewVoiceId}
+                  onChange={(e) => setPreviewVoiceId(e.target.value)}
+                  className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 outline-none font-mono"
+                >
+                  {(voices.length > 0 ? voices : FALLBACK_KOKORO_VOICES).map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.id} — {v.name}{v.gender || v.language ? ` (${[v.gender, v.language].filter(Boolean).join(', ')})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </>
           )}
 
