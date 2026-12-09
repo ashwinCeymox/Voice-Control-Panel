@@ -23,6 +23,7 @@ from app.api.api_testing import router as api_testing_router
 from app.core.config import settings
 from app.core.errors import AppError, app_error_handler
 from app.core.logging import setup_logging
+from app.services.metrics import metrics_collector
 from app.storage.database import init_db
 import asyncio
 import logging
@@ -183,6 +184,11 @@ async def request_id_middleware(request: Request, call_next):
     request.state.request_id = f"req-{request_id}"
     response = await call_next(request)
     response.headers["x-request-id"] = request.state.request_id
+    try:
+        if request.url.path not in ("/health/live", "/health/ready", "/metrics"):
+            metrics_collector.inc_request(request.url.path, response.status_code)
+    except Exception:
+        pass
     return response
 
 

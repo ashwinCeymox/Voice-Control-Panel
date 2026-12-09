@@ -77,6 +77,22 @@ def test_metrics_active_streams_gauge():
 def test_metrics_turn_latency_histogram():
     """Recording turn latency populates histogram buckets, sum, and count."""
     metrics_collector.observe_turn_latency(0.18)  # fits in <= 0.25, 0.5, etc.
+
+
+def test_middleware_records_requests_and_excludes_health_and_metrics():
+    """HTTP middleware records voice_agent_requests_total, excluding /health/* and /metrics."""
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {settings.ADMIN_API_KEY}"}
+
+    client.get("/health/live")
+    client.get("/v1/providers", headers=headers)
+    metrics_resp = client.get("/metrics", headers=headers)
+    assert metrics_resp.status_code == 200
+    body = metrics_resp.text
+
+    assert 'voice_agent_requests_total{endpoint="/v1/providers",status="200"}' in body
+    assert 'endpoint="/health/live"' not in body
+    assert 'endpoint="/metrics"' not in body
     metrics_collector.observe_turn_latency(0.75)  # fits in <= 1.0, 2.5, etc.
 
     body = metrics_collector.render_prometheus()
