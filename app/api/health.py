@@ -4,7 +4,12 @@ import sys
 import httpx
 from fastapi import APIRouter, Depends
 from app.core.config import settings
-from app.core.security import create_websocket_ticket, require_api_key
+from app.core.security import (
+    ApiKeyRecord,
+    create_websocket_ticket,
+    get_authenticated_key,
+    require_api_key,
+)
 from app.schemas.voice import TicketResponse
 
 router = APIRouter(tags=["Health & System"])
@@ -131,6 +136,9 @@ async def get_providers(user: str = Depends(require_api_key)):
 
 
 @router.post("/v1/auth/ticket", response_model=TicketResponse)
-async def get_websocket_ticket(user: str = Depends(require_api_key)):
-    ticket = create_websocket_ticket(user)
+async def get_websocket_ticket(
+    key_record: ApiKeyRecord = Depends(get_authenticated_key),
+):
+    user_label = key_record.name or key_record.role
+    ticket = create_websocket_ticket(user_label, key_record=key_record)
     return TicketResponse(ticket=ticket, expires_in=60)

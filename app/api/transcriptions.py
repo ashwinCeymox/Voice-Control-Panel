@@ -72,9 +72,18 @@ async def create_transcription(
 
     status_code = 200
     audio_seconds = 0.0
+    output_chars = 0
+    queue_wait_ms: Optional[float] = None
+    active_concurrency: Optional[int] = None
+    finish_reason = "stop"
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    used_native = False
     async with stt_limiter.acquire(
         key_id=key.id, backend="stt", max_concurrent=key.max_concurrent
-    ):
+    ) as lease:
+        queue_wait_ms = lease.queue_wait_ms
+        active_concurrency = lease.active_concurrency
         try:
             from app.services.streaming_bridge_client import (
                 is_native_parakeet_eligible,
@@ -82,6 +91,7 @@ async def create_transcription(
             )
 
             if is_native_parakeet_eligible(target_model) and native_service_enabled():
+                used_native = True
                 from app.providers.streaming_stt_client import StreamingSTTClient
 
                 pcm_payload = (
@@ -110,13 +120,21 @@ async def create_transcription(
                 )
             # Rough audio seconds approximation from 16-bit 16kHz mono (32,000 bytes/sec)
             audio_seconds = round(len(audio_content) / 32000.0, 2)
+            resp_text = getattr(resp, "text", None)
+            if isinstance(resp_text, str):
+                output_chars = len(resp_text)
             return resp
         except Exception as e:
             status_code = getattr(e, "status_code", 500)
+            finish_reason = "error"
+            error_code = getattr(e, "code", None)
+            error_message = str(e)
             raise
         finally:
             residency_manager.track_request_end(target_model)
             dur_ms = (time.time() - start_t) * 1000.0
+            audio_input_ms = round((len(audio_content) / 32000.0) * 1000.0, 2)
+            rtf = round(dur_ms / audio_input_ms, 4) if audio_input_ms > 0 else None
             await KeyManager.log_usage(
                 key.id,
                 "/v1/audio/transcriptions",
@@ -125,4 +143,18 @@ async def create_transcription(
                 status_code,
                 model=target_model,
                 profile_id=key.profile_id,
+                key_name=key.name,
+                stage="STT",
+                engine="parakeet.cpp" if used_native else "whisper.cpp",
+                streaming=False,
+                finish_reason=finish_reason,
+                queue_wait_ms=queue_wait_ms,
+                rtf=rtf,
+                audio_input_ms=audio_input_ms,
+                sample_rate_hz=16000,
+                output_characters=output_chars,
+                bytes_in=len(audio_content),
+                active_concurrency=active_concurrency,
+                error_code=error_code,
+                error_message=error_message,
             )

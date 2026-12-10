@@ -287,18 +287,31 @@ def require_scope(required_scope: str):
     return _scope_checker
 
 
-def create_websocket_ticket(user: str = "default") -> str:
+def create_websocket_ticket(
+    user: str = "default", key_record: Optional[ApiKeyRecord] = None
+) -> str:
     """Create a single-use connection ticket valid for 60 seconds."""
     ticket = secrets.token_urlsafe(32)
-    _TICKETS[ticket] = (time.time(), user)
+    _TICKETS[ticket] = (time.time(), user, key_record)
     return ticket
+
+
+def validate_and_consume_ticket_record(
+    ticket: str,
+) -> tuple[Optional[str], Optional[ApiKeyRecord]]:
+    """Validate and consume a single-use ticket, returning (user, key_record)."""
+    if ticket not in _TICKETS:
+        return None, None
+    entry = _TICKETS.pop(ticket)
+    created_at = entry[0]
+    user = entry[1]
+    key_record = entry[2] if len(entry) > 2 else None
+    if time.time() - created_at > TICKET_EXPIRY_SECONDS:
+        return None, None
+    return user, key_record
 
 
 def validate_and_consume_ticket(ticket: str) -> Optional[str]:
     """Validate and immediately consume a single-use ticket."""
-    if ticket not in _TICKETS:
-        return None
-    created_at, user = _TICKETS.pop(ticket)
-    if time.time() - created_at > TICKET_EXPIRY_SECONDS:
-        return None
+    user, _ = validate_and_consume_ticket_record(ticket)
     return user

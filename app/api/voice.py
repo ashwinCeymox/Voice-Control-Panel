@@ -20,7 +20,7 @@ from app.core.config import settings
 from app.core.errors import AppError, PayloadTooLargeError
 from app.core.security import (
     require_scope,
-    validate_and_consume_ticket,
+    validate_and_consume_ticket_record,
     verify_api_key,
     ApiKeyRecord,
 )
@@ -207,11 +207,11 @@ async def voice_stream(
     key_record: Optional[ApiKeyRecord] = None
 
     if ticket:
-        user = validate_and_consume_ticket(ticket)
+        user, ticket_record = validate_and_consume_ticket_record(ticket)
         if not user:
             await websocket.close(code=4401, reason="Invalid or expired ticket")
             return
-        key_record = ApiKeyRecord(
+        key_record = ticket_record or ApiKeyRecord(
             id=f"ticket-{user}",
             name=user,
             role="admin" if user in ("admin", "developer") else "caller",

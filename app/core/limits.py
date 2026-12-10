@@ -5,9 +5,19 @@ Enforces HTTP 429 (per-key) and HTTP 503 with Retry-After (global backend capaci
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+import time
 from typing import Dict
 from fastapi import status
 from app.core.errors import AppError
+
+
+@dataclass
+class LimiterLease:
+    """Telemetry captured when acquiring a BackendLimiter slot."""
+
+    queue_wait_ms: float
+    active_concurrency: int
 
 
 class ConcurrencyLimitExceededError(AppError):
@@ -42,6 +52,7 @@ class BackendLimiter:
         self.queue_timeout = queue_timeout
         self._semaphore = asyncio.Semaphore(backend_cap)
         self._key_counts: Dict[str, int] = {}
+        self._active_total: int = 0
         self._lock = asyncio.Lock()
 
     @asynccontextmanager
@@ -61,6 +72,7 @@ class BackendLimiter:
 
         # 2. Acquire backend semaphore with queue timeout
         acquired_sem = False
+        wait_start = time.monotonic()
         try:
             try:
                 await asyncio.wait_for(
@@ -73,9 +85,19 @@ class BackendLimiter:
                     retry_after=5,
                 )
 
-            yield
+            queue_wait_ms = round((time.monotonic() - wait_start) * 1000.0, 2)
+            async with self._lock:
+                self._active_total += 1
+                active_now = self._active_total
+
+            yield LimiterLease(
+                queue_wait_ms=queue_wait_ms,
+                active_concurrency=active_now,
+            )
         finally:
             if acquired_sem:
+                async with self._lock:
+                    self._active_total = max(0, self._active_total - 1)
                 self._semaphore.release()
             async with self._lock:
                 self._key_counts[key_id] = max(0, self._key_counts.get(key_id, 1) - 1)

@@ -897,6 +897,9 @@ class KeyManager:
         ttfb_ms: Optional[float] = None,
         model: Optional[str] = None,
         profile_id: Optional[str] = None,
+        key_name: Optional[str] = None,
+        profile_name: Optional[str] = None,
+        **telemetry: Any,
     ) -> None:
         """Record usage activity in database without logging request text, prompt, or audio content."""
         now = time.time()
@@ -930,6 +933,9 @@ class KeyManager:
                 input_units=in_u,
                 output_units=out_u,
                 timestamp=now,
+                key_name=key_name,
+                profile_name=profile_name,
+                **telemetry,
             )
         except Exception:
             pass

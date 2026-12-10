@@ -13,7 +13,7 @@ from app.core.errors import AppError
 from app.core.limits import stream_limiter
 from app.core.security import (
     require_admin_key,
-    validate_and_consume_ticket,
+    validate_and_consume_ticket_record,
     verify_api_key,
 )
 from app.providers.streaming_stt_client import StreamingSTTClient
@@ -117,8 +117,10 @@ async def audio_transcription_stream(
     key_record: Optional[ApiKeyRecord] = None
 
     if ticket:
-        user = validate_and_consume_ticket(ticket)
-        if user in ("admin", "developer"):
+        user, ticket_record = validate_and_consume_ticket_record(ticket)
+        if ticket_record is not None:
+            key_record = ticket_record
+        elif user in ("admin", "developer"):
             key_record = ApiKeyRecord(
                 id="ticket-admin",
                 name="Admin Ticket",
@@ -220,8 +222,17 @@ async def audio_transcription_stream(
     await websocket.accept()
 
     start_t = time.time()
+    mono_start = time.monotonic()
     total_audio_bytes = 0
+    bytes_out = 0
+    output_chars = 0
+    ttfb_ms: Optional[float] = None
+    queue_wait_ms: Optional[float] = None
+    active_concurrency: Optional[int] = None
     final_status_code = 200
+    finish_reason = "stop"
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
     req_model_str: Optional[str] = None
     session_model: Optional[str] = None
     metrics_collector.inc_active_streams("stt")
@@ -232,7 +243,9 @@ async def audio_transcription_stream(
             key_id=key_record.id,
             backend="stream_stt",
             max_concurrent=key_record.max_concurrent,
-        ):
+        ) as lease:
+            queue_wait_ms = lease.queue_wait_ms
+            active_concurrency = lease.active_concurrency
             # Receive stream.start handshake first
             first_msg = await websocket.receive()
             if "text" not in first_msg:
@@ -391,6 +404,20 @@ async def audio_transcription_stream(
             async for event in streaming_client.stream(
                 client_audio_stream(), model=session_model, language=session_lang
             ):
+                if ttfb_ms is None and event.get("type") in (
+                    "transcript.partial",
+                    "segment.final",
+                    "transcript.completed",
+                    "transcript.final",
+                ):
+                    ttfb_ms = round((time.monotonic() - mono_start) * 1000.0, 2)
+                evt_text = event.get("text")
+                if isinstance(evt_text, str) and event.get("type") in (
+                    "transcript.completed",
+                    "transcript.final",
+                ):
+                    output_chars = len(evt_text)
+                bytes_out += len(json.dumps(event).encode("utf-8"))
                 await websocket.send_json(event)
                 if event.get("type") in ("transcript.completed", "transcript.final"):
                     break
@@ -399,6 +426,9 @@ async def audio_transcription_stream(
         logger.debug("Client disconnected from streaming STT")
     except AppError as ae:
         final_status_code = ae.status_code
+        finish_reason = "error"
+        error_code = ae.code
+        error_message = ae.message
         logger.warning("Transcription stream error: %s", ae.message)
         try:
             await websocket.send_json(
@@ -413,6 +443,9 @@ async def audio_transcription_stream(
             pass
     except Exception as e:
         final_status_code = 500
+        finish_reason = "error"
+        error_code = "STREAMING_ERROR"
+        error_message = str(e)
         logger.exception("Error in transcription stream: %s", e)
         try:
             await websocket.send_json(
@@ -428,11 +461,37 @@ async def audio_transcription_stream(
         metrics_collector.dec_active_streams("stt")
         dur_ms = (time.time() - start_t) * 1000.0
         audio_sec = round(total_audio_bytes / 32000.0, 2)
+        audio_input_ms = round((total_audio_bytes / 32000.0) * 1000.0, 2)
+        rtf = round(dur_ms / audio_input_ms, 4) if audio_input_ms > 0 else None
+        used_model = session_model or req_model_str
+        engine_name = (
+            "parakeet.cpp"
+            if used_model and "parakeet" in used_model.lower()
+            else "sherpa-onnx"
+        )
         await KeyManager.log_usage(
             key_record.id,
             "/v1/audio/transcriptions/stream",
             dur_ms,
             audio_sec,
             final_status_code,
-            model=session_model or req_model_str,
+            ttfb_ms=ttfb_ms,
+            model=used_model,
+            profile_id=key_record.profile_id,
+            key_name=key_record.name,
+            stage="STT",
+            engine=engine_name,
+            streaming=True,
+            finish_reason=finish_reason,
+            queue_wait_ms=queue_wait_ms,
+            rtf=rtf,
+            audio_input_ms=audio_input_ms,
+            sample_rate_hz=16000,
+            output_characters=output_chars,
+            audio_format="pcm_s16le",
+            bytes_in=total_audio_bytes,
+            bytes_out=bytes_out,
+            active_concurrency=active_concurrency,
+            error_code=error_code,
+            error_message=error_message,
         )

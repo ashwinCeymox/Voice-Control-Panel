@@ -182,6 +182,7 @@ class Settings(BaseSettings):
         return ["http://localhost:5173", "http://127.0.0.1:5173"]
     ENABLE_DOCS: bool = False
     LOG_TRANSCRIPTS: bool = False
+    LOG_TIMEZONE: str = os.environ.get("LOG_TIMEZONE", "Asia/Kolkata")
     STT_ALLOW_FALLBACK: bool = False
 
     # Limits & Timeouts

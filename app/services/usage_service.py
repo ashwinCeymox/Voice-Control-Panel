@@ -9,6 +9,7 @@ import math
 import io
 import csv
 from typing import Optional, List, Dict, Any, Tuple
+from app.core.logging import format_iso_timestamp, log_request_telemetry
 from app.storage.database import get_db
 from app.services.metrics import metrics_collector
 
@@ -74,6 +75,36 @@ async def record_usage_event(
     actor_type: Optional[str] = None,
     key_name: Optional[str] = None,
     profile_name: Optional[str] = None,
+    request_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+    turn_id: Optional[str] = None,
+    stage: Optional[str] = None,
+    engine: Optional[str] = None,
+    quantization: Optional[str] = None,
+    device: Optional[str] = None,
+    streaming: Optional[bool] = None,
+    finish_reason: Optional[str] = None,
+    queue_wait_ms: Optional[float] = None,
+    model_load_ms: Optional[float] = None,
+    rtf: Optional[float] = None,
+    audio_input_ms: Optional[float] = None,
+    audio_output_ms: Optional[float] = None,
+    sample_rate_hz: Optional[int] = None,
+    prompt_tokens: Optional[int] = None,
+    cached_tokens: Optional[int] = None,
+    completion_tokens: Optional[int] = None,
+    tokens_per_sec: Optional[float] = None,
+    prompt_eval_ms: Optional[float] = None,
+    generation_ms: Optional[float] = None,
+    input_characters: Optional[int] = None,
+    output_characters: Optional[int] = None,
+    voice: Optional[str] = None,
+    audio_format: Optional[str] = None,
+    active_concurrency: Optional[int] = None,
+    gpu_memory_used_mb: Optional[float] = None,
+    gpu_memory_free_mb: Optional[float] = None,
+    gpu_utilization_pct: Optional[float] = None,
+    error_message: Optional[str] = None,
 ) -> None:
     """Record a rich usage event in SQLite. Never logs prompts, content, or audio."""
     ts = timestamp if timestamp is not None else time.time()
@@ -120,6 +151,48 @@ async def record_usage_event(
                 else "System (unattributed)"
             )
 
+    log_request_telemetry(
+        ts=ts,
+        request_id=request_id,
+        session_id=session_id,
+        turn_id=turn_id,
+        stage=stage,
+        engine=engine,
+        model=model,
+        quantization=quantization,
+        device=device,
+        endpoint=endpoint,
+        streaming=streaming,
+        http_status=status,
+        finish_reason=finish_reason,
+        queue_wait_ms=queue_wait_ms,
+        model_load_ms=model_load_ms,
+        ttfb_ms=ttfb_ms,
+        latency_ms=latency_ms,
+        rtf=rtf,
+        audio_input_ms=audio_input_ms,
+        audio_output_ms=audio_output_ms,
+        sample_rate_hz=sample_rate_hz,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
+        completion_tokens=completion_tokens,
+        tokens_per_sec=tokens_per_sec,
+        prompt_eval_ms=prompt_eval_ms,
+        generation_ms=generation_ms,
+        input_characters=input_characters,
+        output_characters=output_characters,
+        voice=voice,
+        audio_format=audio_format,
+        bytes_in=bytes_in,
+        bytes_out=bytes_out,
+        active_concurrency=active_concurrency,
+        gpu_memory_used_mb=gpu_memory_used_mb,
+        gpu_memory_free_mb=gpu_memory_free_mb,
+        gpu_utilization_pct=gpu_utilization_pct,
+        error_code=error_code,
+        error_message=error_message,
+    )
+
     try:
         async with get_db() as db:
             await db.execute(
@@ -127,9 +200,16 @@ async def record_usage_event(
                 INSERT INTO usage_events (
                     ts, key_id, profile_id, endpoint, model, status,
                     latency_ms, ttfb_ms, input_units, output_units,
-                    bytes_in, bytes_out, error_code, actor_type, key_name, profile_name
+                    bytes_in, bytes_out, error_code, actor_type, key_name, profile_name,
+                    request_id, session_id, turn_id, stage, engine, quantization, device,
+                    streaming, finish_reason, queue_wait_ms, model_load_ms, rtf,
+                    audio_input_ms, audio_output_ms, sample_rate_hz,
+                    prompt_tokens, cached_tokens, completion_tokens, tokens_per_sec,
+                    prompt_eval_ms, generation_ms, input_characters, output_characters,
+                    voice, audio_format, active_concurrency,
+                    gpu_memory_used_mb, gpu_memory_free_mb, gpu_utilization_pct, error_message
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -148,6 +228,36 @@ async def record_usage_event(
                     resolved_actor,
                     resolved_key_name,
                     resolved_profile_name,
+                    request_id,
+                    session_id,
+                    turn_id,
+                    stage,
+                    engine,
+                    quantization,
+                    device,
+                    1 if streaming is True else (0 if streaming is False else None),
+                    finish_reason,
+                    queue_wait_ms,
+                    model_load_ms,
+                    rtf,
+                    audio_input_ms,
+                    audio_output_ms,
+                    sample_rate_hz,
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                    tokens_per_sec,
+                    prompt_eval_ms,
+                    generation_ms,
+                    input_characters,
+                    output_characters,
+                    voice,
+                    audio_format,
+                    active_concurrency,
+                    gpu_memory_used_mb,
+                    gpu_memory_free_mb,
+                    gpu_utilization_pct,
+                    error_message,
                 ),
             )
             await db.commit()
@@ -561,9 +671,7 @@ class UsageService:
                 {
                     "id": r[0],
                     "ts": r[1],
-                    "timestamp_iso": time.strftime(
-                        "%Y-%m-%d %H:%M:%SZ", time.gmtime(r[1])
-                    ),
+                    "timestamp_iso": format_iso_timestamp(r[1]),
                     "key_id": r[2],
                     "key_name": k_name,
                     "key_prefix": k_name,

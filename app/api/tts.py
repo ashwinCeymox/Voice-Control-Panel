@@ -77,11 +77,14 @@ async def text_to_speech_stream(
     speed = request.voice_settings.speed if request.voice_settings else 1.0
     status_code = 200
     pcm_bytes = b""
+    finish_reason = "stop"
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
     residency_manager.track_request_start(target_engine)
     try:
         async with tts_limiter.acquire(
             key_id=key.id, backend="tts", max_concurrent=key.max_concurrent
-        ):
+        ) as lease:
             try:
                 pcm_bytes = await tts_client.synthesize_http(
                     text=request.text,
@@ -100,6 +103,9 @@ async def text_to_speech_stream(
                 )
             except Exception as e:
                 status_code = getattr(e, "status_code", 502)
+                finish_reason = "error"
+                error_code = getattr(e, "code", None)
+                error_message = str(e)
                 from app.core.errors import AppError
                 if isinstance(e, (AppError, HTTPException)):
                     raise
@@ -109,12 +115,33 @@ async def text_to_speech_stream(
                 dur_ms = (time.time() - start_t) * 1000.0
                 # 24kHz 16-bit mono = 48,000 bytes/sec
                 audio_sec = round(len(pcm_bytes) / 48000.0, 2)
+                audio_output_ms = round((len(pcm_bytes) / 48000.0) * 1000.0, 2)
+                rtf = round(dur_ms / audio_output_ms, 4) if audio_output_ms > 0 else None
                 await KeyManager.log_usage(
                     key.id,
                     f"/v1/text-to-speech/{target_voice}/stream",
                     dur_ms,
                     audio_sec,
                     status_code,
+                    model=target_engine,
+                    profile_id=key.profile_id,
+                    key_name=key.name,
+                    stage="TTS",
+                    engine="kokoro",
+                    streaming=False,
+                    finish_reason=finish_reason,
+                    queue_wait_ms=lease.queue_wait_ms,
+                    rtf=rtf,
+                    audio_output_ms=audio_output_ms,
+                    sample_rate_hz=24000,
+                    input_characters=len(request.text),
+                    voice=target_voice,
+                    audio_format="pcm_s16le",
+                    bytes_in=len(request.text.encode("utf-8")),
+                    bytes_out=len(pcm_bytes),
+                    active_concurrency=lease.active_concurrency,
+                    error_code=error_code,
+                    error_message=error_message,
                 )
     finally:
         residency_manager.track_request_end(target_engine)
