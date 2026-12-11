@@ -28,8 +28,12 @@ services:
       dockerfile: docker/Dockerfile.tts
     volumes:
       - ./models:/app/models
-    command: ["local-tts", "server", "--host", "0.0.0.0", "--port", "8880",
-              "--disable-pocket", "--disable-kitten", "--disable-qwen"]
+      - tts-hf-cache:/root/.cache/huggingface
+    environment:
+      - TTS_DISABLED_ENGINES=${TTS_DISABLED_ENGINES:-}
+    command: >
+      local-tts server --host 0.0.0.0 --port 8880
+      ${TTS_DISABLED_ENGINES:-}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://127.0.0.1:8880/v1/models"]
       interval: 10s
@@ -151,3 +155,6 @@ services:
 networks:
   voice-net:
     driver: bridge
+
+volumes:
+  tts-hf-cache:

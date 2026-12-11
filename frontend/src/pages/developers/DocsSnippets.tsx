@@ -30,7 +30,8 @@ interface VoiceItem {
   language?: string;
 }
 
-const FALLBACK_KOKORO_VOICES: VoiceItem[] = [
+// Kokoro-specific fallback voices used only when GET /v1/voices is unreachable
+const FALLBACK_VOICES: VoiceItem[] = [
   { id: 'af_heart', name: 'Heart', gender: 'female', language: 'en' },
   { id: 'af_bella', name: 'Bella', gender: 'female', language: 'en' },
   { id: 'af_sarah', name: 'Sarah', gender: 'female', language: 'en' },
@@ -167,7 +168,7 @@ export const DocsSnippets: React.FC = () => {
                 gender: v.gender,
                 language: v.language,
               }))
-            : FALLBACK_KOKORO_VOICES;
+            : FALLBACK_VOICES;
         setVoices(vList);
         if (vList.length > 0) {
           if (!vList.some((v) => v.id === selectedVoice)) {
@@ -179,7 +180,7 @@ export const DocsSnippets: React.FC = () => {
         }
       })
       .catch(() => {
-        setVoices(FALLBACK_KOKORO_VOICES);
+        setVoices(FALLBACK_VOICES);
       });
   }, [endpoint, selectedModel]);
 
@@ -876,7 +877,7 @@ console.log(await res.json());`;
                   onChange={(e) => setPreviewVoiceId(e.target.value)}
                   className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 outline-none font-mono"
                 >
-                  {(voices.length > 0 ? voices : FALLBACK_KOKORO_VOICES).map((v) => (
+                  {(voices.length > 0 ? voices : FALLBACK_VOICES).map((v) => (
                     <option key={v.id} value={v.id}>
                       {v.id} — {v.name}{v.gender || v.language ? ` (${[v.gender, v.language].filter(Boolean).join(', ')})` : ''}
                     </option>

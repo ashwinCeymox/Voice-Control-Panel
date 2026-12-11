@@ -252,16 +252,14 @@ start_local_tts() {
     local tts_dir
     tts_dir="$(cd "$(dirname "$(dirname "${tts_bin}")")" 2>/dev/null && pwd || echo "${ROOT_DIR}")"
 
-    # Disable pocket, kitten, and qwen per localtts.md Section 6 to dedicate memory strictly to Kokoro
+    # Engines can be selectively disabled via TTS_DISABLED_ENGINES (empty = all engines enabled)
     # Do NOT pass --preload: lazy-load on first synthesis to allow instant server boot and port binding
     (
         cd "${tts_dir}"
         nohup "${tts_bin}" server \
             --host 127.0.0.1 \
             --port "${TTS_PORT}" \
-            --disable-pocket \
-            --disable-kitten \
-            --disable-qwen \
+            ${TTS_DISABLED_ENGINES:-} \
             >> "${LOGS_DIR}/local-tts.log" 2>&1 &
         echo $! > "${RUN_DIR}/local-tts.pid"
     )

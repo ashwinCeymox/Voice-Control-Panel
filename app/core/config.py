@@ -35,8 +35,8 @@ class Settings(BaseSettings):
     TTS_PORT: int = 8880
     LOCAL_TTS_HTTP_BASE_URL: str = "http://127.0.0.1:8880"
     LOCAL_TTS_WS_BASE_URL: str = "ws://127.0.0.1:8880"
-    LOCAL_TTS_MODEL: str = "kokoro"
-    LOCAL_TTS_VOICE_ID: str = "af_heart"
+    LOCAL_TTS_MODEL: str = os.environ.get("LOCAL_TTS_MODEL", "kokoro")
+    LOCAL_TTS_VOICE_ID: str = os.environ.get("LOCAL_TTS_VOICE_ID", "af_heart")
     LOCAL_TTS_SPEED: float = 1.0
 
     # Streaming STT (sherpa-onnx / Moonshine)

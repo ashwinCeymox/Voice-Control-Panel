@@ -2,107 +2,36 @@
 
 import asyncio
 import base64
-from contextlib import asynccontextmanager
 import json
 import logging
 from typing import AsyncGenerator, Dict, List, Optional
 import httpx
 import websockets
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
-from app.core.capacity import resolve_runtime_capacity
 from app.core.config import settings
 from app.core.errors import ProviderTimeoutError, ProviderUnavailableError
-from app.core.limits import BackendOverloadedError
 from app.schemas.voice import Voice, VoiceSettings
 
 logger = logging.getLogger("voice_agent.providers.tts")
 
+# Per-engine concurrency gates to allow fast engines (e.g. kokoro) higher parallelism
+# while serializing heavier/unknown engines by default.
+_tts_gates: Dict[str, asyncio.Semaphore] = {}
+_tts_gates_lock = asyncio.Lock()
 
-class TTSGate:
-    """Async gate for local-tts synthesis: uncapped by default (None/0), or bounded + queued when overridden."""
-
-    def __init__(self, total_slots: Optional[int] = None, queue_timeout_s: float = 30.0):
-        self.total_slots: Optional[int] = (
-            int(total_slots) if (total_slots is not None and int(total_slots) > 0) else None
-        )
-        self.queue_timeout_s = queue_timeout_s
-        self._semaphore = (
-            asyncio.Semaphore(self.total_slots) if self.total_slots is not None else None
-        )
-        self.in_use: int = 0
-        self.queued: int = 0
-
-    def configure(self, total_slots: Optional[int]) -> None:
-        self.total_slots = (
-            int(total_slots) if (total_slots is not None and int(total_slots) > 0) else None
-        )
-        self._semaphore = (
-            asyncio.Semaphore(self.total_slots) if self.total_slots is not None else None
-        )
-
-    def stats(self) -> Dict[str, object]:
-        return {
-            "cap": "uncapped" if self.total_slots is None else self.total_slots,
-            "active": self.in_use,
-            "queued": self.queued,
-        }
-
-    @asynccontextmanager
-    async def acquire(self):
-        if self._semaphore is None:
-            self.in_use += 1
-            try:
-                yield
-            finally:
-                self.in_use = max(0, self.in_use - 1)
-            return
-
-        self.queued += 1
-        queue_pos = self.queued
-        if self.in_use >= (self.total_slots or 0):
-            logger.info(
-                json.dumps(
-                    {
-                        "event": "tts_queued",
-                        "queue_position": queue_pos,
-                        "wait_estimate_ms": queue_pos * 200,
-                        "total_slots": self.total_slots,
-                        "in_use": self.in_use,
-                    }
-                )
-            )
-        acquired = False
-        try:
-            try:
-                await asyncio.wait_for(
-                    self._semaphore.acquire(), timeout=self.queue_timeout_s
-                )
-                acquired = True
-            except asyncio.TimeoutError:
-                raise BackendOverloadedError(
-                    f"TTS queue timed out after {self.queue_timeout_s}s.",
-                    retry_after=5,
-                )
-            finally:
-                self.queued = max(0, self.queued - 1)
-
-            self.in_use += 1
-            yield
-        finally:
-            if acquired:
-                self.in_use = max(0, self.in_use - 1)
-                self._semaphore.release()
+TTS_ENGINE_CONCURRENCY: Dict[str, int] = {
+    "kokoro": 2,
+    "default": 1,
+}
 
 
-_tts_gate = TTSGate(total_slots=resolve_runtime_capacity()["tts_gate_size"])
-
-
-def configure_tts_gate(total_slots: Optional[int]) -> None:
-    _tts_gate.configure(total_slots)
-
-
-def get_tts_gate_stats() -> Dict[str, object]:
-    return _tts_gate.stats()
+async def get_tts_gate(model_id: str) -> asyncio.Semaphore:
+    key = (model_id or settings.LOCAL_TTS_MODEL or "kokoro").strip().lower()
+    async with _tts_gates_lock:
+        if key not in _tts_gates:
+            cap = TTS_ENGINE_CONCURRENCY.get(key, TTS_ENGINE_CONCURRENCY["default"])
+            _tts_gates[key] = asyncio.Semaphore(cap)
+        return _tts_gates[key]
 
 
 class LocalTTSClient:
@@ -131,7 +60,9 @@ class LocalTTSClient:
             return await self._do_synthesize_http(
                 text=text, voice_id=voice_id, model_id=model_id, speed=speed
             )
-        async with _tts_gate.acquire():
+        target_model = model_id or settings.LOCAL_TTS_MODEL
+        gate = await get_tts_gate(target_model)
+        async with gate:
             return await self._do_synthesize_http(
                 text=text, voice_id=voice_id, model_id=model_id, speed=speed
             )
@@ -204,9 +135,10 @@ class LocalTTSClient:
         speed: float = 1.0,
     ) -> AsyncGenerator[bytes, None]:
         """Upstream WebSocket speech synthesis streaming raw PCM chunks with HTTP fallback."""
-        async with _tts_gate.acquire():
-            target_voice = voice_id or settings.LOCAL_TTS_VOICE_ID
-            target_model = model_id or settings.LOCAL_TTS_MODEL
+        target_voice = voice_id or settings.LOCAL_TTS_VOICE_ID
+        target_model = model_id or settings.LOCAL_TTS_MODEL
+        gate = await get_tts_gate(target_model)
+        async with gate:
             ws_url = f"{self.ws_base_url}/v1/text-to-speech/{target_voice}/stream-input?model_id={target_model}"
 
             buffered_text: List[str] = []
@@ -316,10 +248,8 @@ class LocalTTSClient:
                 raise ProviderUnavailableError("local-tts WebSocket", details=str(exc))
 
     async def list_voices(self, model_id: Optional[str] = None) -> List[Voice]:
-        """Fetch available voices with retry and fallback cache."""
+        """Fetch available voices for any local-tts engine with retry and cache."""
         target_model = model_id or settings.LOCAL_TTS_MODEL or "kokoro"
-        if target_model.lower() not in ("kokoro", "kokoro-82m", "default"):
-            return []
 
         url = f"{self.http_base_url}/v1/voices?model_id={target_model}"
         for attempt in range(2):
@@ -390,24 +320,11 @@ class LocalTTSClient:
         except Exception:
             pass
 
-        # Built-in standard Kokoro voice catalog fallback
-        standard_voices = [
-            Voice(voice_id="af_heart", name="Heart (American Female)", category="premade", settings=VoiceSettings(speed=1.0)),
-            Voice(voice_id="af_bella", name="Bella (American Female)", category="premade", settings=VoiceSettings(speed=1.0)),
-            Voice(voice_id="af_nicole", name="Nicole (American Female)", category="premade", settings=VoiceSettings(speed=1.0)),
-            Voice(voice_id="af_sarah", name="Sarah (American Female)", category="premade", settings=VoiceSettings(speed=1.0)),
-            Voice(voice_id="am_adam", name="Adam (American Male)", category="premade", settings=VoiceSettings(speed=1.0)),
-            Voice(voice_id="am_michael", name="Michael (American Male)", category="premade", settings=VoiceSettings(speed=1.0)),
-            Voice(voice_id="bf_emma", name="Emma (British Female)", category="premade", settings=VoiceSettings(speed=1.0)),
-            Voice(voice_id="bf_isabella", name="Isabella (British Female)", category="premade", settings=VoiceSettings(speed=1.0)),
-            Voice(voice_id="bm_george", name="George (British Male)", category="premade", settings=VoiceSettings(speed=1.0)),
-            Voice(voice_id="bm_lewis", name="Lewis (British Male)", category="premade", settings=VoiceSettings(speed=1.0)),
-        ]
-        LocalTTSClient._cached_voices = standard_voices
-        return standard_voices
+        logger.warning("Could not fetch voices from local-tts, returning empty list")
+        return []
 
     async def list_models(self) -> List[Dict[str, str]]:
-        """Fetch available TTS engine models (restricted to Kokoro)."""
+        """Fetch available TTS engine models from local-tts."""
         url = f"{self.http_base_url}/v1/models"
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
@@ -417,17 +334,17 @@ class LocalTTSClient:
                     raw_models = (
                         data if isinstance(data, list) else data.get("models", [])
                     )
-                    filtered = [
+                    discovered = [
                         {
                             "id": m.get("model_id") or m.get("id"),
                             "name": m.get("name") or m.get("model_id") or m.get("id"),
                         }
                         for m in raw_models
                         if (m.get("model_id") or m.get("id"))
-                        and "kokoro" in (m.get("model_id") or m.get("id")).lower()
                     ]
-                    if filtered:
-                        return filtered
+                    if discovered:
+                        return discovered
         except Exception:
             pass
-        return [{"id": "kokoro", "name": "Kokoro (Default)"}]
+        default_model = settings.LOCAL_TTS_MODEL or "kokoro"
+        return [{"id": default_model, "name": default_model}]

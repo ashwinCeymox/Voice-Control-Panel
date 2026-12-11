@@ -21,26 +21,27 @@ tts_client = LocalTTSClient()
 _VOICE_OVERRIDES: Dict[str, Dict[str, str]] = {}
 
 
-def infer_voice_metadata(voice_id: str) -> Dict[str, str]:
-    """Infer gender and language/accent from Kokoro naming conventions."""
-    match = re.match(r"^([a-z])([fm])_(.+)$", voice_id)
-    if match:
-        accent_code, gender_code, base_name = match.groups()
-        gender = "female" if gender_code == "f" else "male"
-        language_map = {
-            "a": "en-us",
-            "b": "en-gb",
-            "j": "ja",
-            "z": "zh",
-            "e": "es",
-            "f": "fr",
-            "h": "hi",
-            "i": "it",
-            "p": "pt",
-        }
-        lang = language_map.get(accent_code, "en")
-        clean_name = base_name.replace("_", " ").title()
-        return {"gender": gender, "language": lang, "inferred_name": clean_name}
+def infer_voice_metadata(voice_id: str, engine: str = "kokoro") -> Dict[str, str]:
+    """Infer gender and language/accent from Kokoro naming conventions, or return generic metadata."""
+    if engine.lower() in ("kokoro", "kokoro-82m", "default"):
+        match = re.match(r"^([a-z])([fm])_(.+)$", voice_id)
+        if match:
+            accent_code, gender_code, base_name = match.groups()
+            gender = "female" if gender_code == "f" else "male"
+            language_map = {
+                "a": "en-us",
+                "b": "en-gb",
+                "j": "ja",
+                "z": "zh",
+                "e": "es",
+                "f": "fr",
+                "h": "hi",
+                "i": "it",
+                "p": "pt",
+            }
+            lang = language_map.get(accent_code, "en")
+            clean_name = base_name.replace("_", " ").title()
+            return {"gender": gender, "language": lang, "inferred_name": clean_name}
 
     return {"gender": "unknown", "language": "en", "inferred_name": voice_id}
 
@@ -52,13 +53,13 @@ async def text_to_speech_stream(
     voice_id: Optional[str] = "af_heart",
     key: ApiKeyRecord = Depends(require_scope("tts")),
 ):
-    target_voice = (voice_id or "af_heart").strip() or "af_heart"
-    target_engine = request.model_id or settings.LOCAL_TTS_MODEL or "kokoro"
-    if target_engine.lower() not in ("kokoro", "kokoro-82m", "default"):
-        raise HTTPException(
-            status_code=400,
-            detail=f"TTS engine '{target_engine}' is not available: Only the resident Kokoro TTS engine is currently supported. Engine '{target_engine}' is disabled.",
-        )
+    target_voice = (voice_id or settings.LOCAL_TTS_VOICE_ID or "af_heart").strip() or "af_heart"
+    raw_model = (request.model_id or "").strip()
+    target_engine = (
+        settings.LOCAL_TTS_MODEL or "kokoro"
+        if raw_model.lower() in ("", "default")
+        else raw_model
+    )
     is_avail, unavail_reason = await model_registry.probe_tts_engine(target_engine)
     if not is_avail:
         raise HTTPException(
@@ -128,7 +129,7 @@ async def text_to_speech_stream(
                     profile_id=key.profile_id,
                     key_name=key.name,
                     stage="TTS",
-                    engine="kokoro",
+                    engine=target_engine,
                     streaming=False,
                     finish_reason=finish_reason,
                     queue_wait_ms=lease.queue_wait_ms,
@@ -154,16 +155,19 @@ async def get_voices(
     model_id: Optional[str] = Query(None),
     key: ApiKeyRecord = Depends(require_scope("tts")),
 ):
-    target_engine = engine or model_id or settings.LOCAL_TTS_MODEL or "kokoro"
-    if target_engine.lower() not in ("kokoro", "kokoro-82m", "default"):
-        return {"voices": []}
+    raw_engine = (engine or model_id or "").strip()
+    target_engine = (
+        settings.LOCAL_TTS_MODEL or "kokoro"
+        if raw_engine.lower() in ("", "default")
+        else raw_engine
+    )
 
     is_avail, _ = await model_registry.probe_tts_engine(target_engine)
     if not is_avail:
         return {"voices": []}
 
     raw_voices = await tts_client.list_voices(model_id=target_engine)
-    if not raw_voices and target_engine.lower() in ("kokoro", "kokoro-82m", "default"):
+    if not raw_voices and target_engine.lower() in ("kokoro", "kokoro-82m"):
         from app.schemas.voice import Voice, VoiceSettings
 
         raw_voices = [
@@ -178,7 +182,7 @@ async def get_voices(
 
     for v in raw_voices:
         vid = v.voice_id
-        meta = infer_voice_metadata(vid)
+        meta = infer_voice_metadata(vid, engine=target_engine)
         override = _VOICE_OVERRIDES.get(vid, {})
 
         gender = override.get(
@@ -196,7 +200,7 @@ async def get_voices(
                 "gender": gender,
                 "language": meta["language"],
                 "engine": target_engine,
-                "backend": "kokoro" if "kokoro" in target_engine.lower() else target_engine,
+                "backend": target_engine,
                 "sample_rate": 24000,
                 "endpoint": "POST /v1/text-to-speech/{voice_id}/stream",
                 "source": source,
@@ -223,14 +227,20 @@ async def update_voice_meta(
 @router.post("/v1/voices/{id}/preview")
 async def preview_voice(
     id: str,
+    model_id: Optional[str] = Query(None),
     key: ApiKeyRecord = Depends(require_scope("tts")),
 ):
+    target_engine = (
+        settings.LOCAL_TTS_MODEL or "kokoro"
+        if not model_id or model_id.strip().lower() in ("", "default")
+        else model_id.strip()
+    )
     sample_text = "Hello! This is a preview of my synthetic voice."
     try:
         pcm_bytes = await tts_client.synthesize_http(
             text=sample_text,
             voice_id=id,
-            model_id="kokoro",
+            model_id=target_engine,
         )
         headers = {
             "Content-Type": "audio/pcm;rate=24000;encoding=signed-int;bits=16",
@@ -249,8 +259,8 @@ async def preview_voice(
 @router.get("/v1/tts/models", response_model=TTSModelListResponse)
 async def get_tts_models(key: ApiKeyRecord = Depends(require_scope("tts"))):
     tts_models = await model_registry.list_models(task="tts", available=True)
-    tts_models = [m for m in tts_models if "kokoro" in m["id"].lower()]
-    models = [{"id": m["id"], "name": m["display_name"]} for m in tts_models]
+    models = [{"id": m["id"], "name": m.get("display_name") or m["id"]} for m in tts_models]
     if not models:
-        models = [{"id": "kokoro", "name": "Kokoro"}]
+        default_id = settings.LOCAL_TTS_MODEL or "kokoro"
+        models = [{"id": default_id, "name": default_id.title()}]
     return TTSModelListResponse(models=models)

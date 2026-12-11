@@ -68,11 +68,11 @@ class ModelRegistryService:
             if (now - cached[2]) < cache_ttl:
                 return cached[0], cached[1]
 
-        # Pocket/Kitten and non-Kokoro engines are disabled; only Kokoro is supported
-        if engine_id.lower() not in ("kokoro", "kokoro-82m", "default"):
-            reason = f"Engine '{engine_id}' is not installed or disabled. Only the resident Kokoro TTS engine is supported."
-            self._tts_availability_cache[engine_id.lower()] = (False, reason, now)
-            return False, reason
+        norm_id = (
+            (settings.LOCAL_TTS_MODEL or "kokoro").lower()
+            if engine_id.lower() == "default"
+            else engine_id.lower()
+        )
 
         url = f"{settings.LOCAL_TTS_HTTP_BASE_URL.rstrip('/')}/v1/models"
         try:
@@ -80,12 +80,13 @@ class ModelRegistryService:
                 resp = await client.get(url)
                 if resp.status_code == 200:
                     models = resp.json()
-                    model_ids = (
-                        {m.get("model_id", "").lower() for m in models}
-                        if isinstance(models, list)
-                        else set()
-                    )
-                    if "kokoro" in model_ids:
+                    items = models if isinstance(models, list) else models.get("models", [])
+                    model_ids = {
+                        str(m.get("model_id") or m.get("id") or "").lower()
+                        for m in items
+                        if isinstance(m, dict)
+                    }
+                    if norm_id in model_ids or (norm_id == "kokoro-82m" and "kokoro" in model_ids):
                         self._tts_availability_cache[engine_id.lower()] = (
                             True,
                             None,
@@ -93,7 +94,7 @@ class ModelRegistryService:
                         )
                         return True, None
                     else:
-                        reason = f"Kokoro engine not found in registered TTS engines: {model_ids}"
+                        reason = f"TTS engine '{engine_id}' not found in registered TTS engines: {model_ids}"
                         self._tts_availability_cache[engine_id.lower()] = (
                             False,
                             reason,
@@ -469,9 +470,6 @@ class ModelRegistryService:
                         mid = item.get("model_id") or item.get("id")
                         if not mid:
                             continue
-                        # Restrict local-tts models exclusively to Kokoro
-                        if "kokoro" not in mid.lower():
-                            continue
                         name = item.get("name") or mid.title()
 
                         # Run availability probe
@@ -504,29 +502,6 @@ class ModelRegistryService:
                         )
         except Exception as e:
             logger.warning("Error scanning local-tts models: %s", e)
-
-        if not any(m["id"] == "kokoro" for m in models):
-            models.append(
-                {
-                    "id": "kokoro",
-                    "display_name": "Kokoro (Default)",
-                    "family": "kokoro",
-                    "task": "tts",
-                    "kind": None,
-                    "engine": "local-tts",
-                    "runtime": "kokoro-onnx",
-                    "params": "82M",
-                    "languages": ["en"],
-                    "size_mb": 350,
-                    "license": "Apache-2.0",
-                    "installed": True,
-                    "available": True,
-                    "unavailable_reason": None,
-                    "loaded": True,
-                    "classification_source": "metadata",
-                    "classification_confidence": "high",
-                }
-            )
 
         return models
 
@@ -620,9 +595,6 @@ class ModelRegistryService:
             if mid_lower in ("parakeet-cpp", "llama-cpp", "whisper-cpp", "piper", "vits", "localai") or any(
                 p in mid_lower for p in ("ced-tiny", "diariz", "silero_vad")
             ):
-                continue
-            # Enforce Kokoro-only policy platform-wide: disable and exclude any non-Kokoro TTS model
-            if m.get("task") == "tts" and "kokoro" not in m.get("id", "").lower():
                 continue
             if (
                 not include_unclassified

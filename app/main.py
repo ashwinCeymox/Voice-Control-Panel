@@ -94,11 +94,9 @@ async def lifespan(app: FastAPI):
     setup_logging()
     from app.core.capacity import query_gpu_vram, resolve_runtime_capacity
     from app.core.limits import llm_limiter, stream_limiter, stt_limiter, tts_limiter
-    from app.providers.localtts_client import configure_tts_gate
 
     vram_info = query_gpu_vram(use_cache=False)
     cap = resolve_runtime_capacity(vram_info)
-    configure_tts_gate(cap["tts_gate_size"])
 
     logger.info("========================================")
     logger.info("  CONCURRENCY: Uncapped (auto-configured)")

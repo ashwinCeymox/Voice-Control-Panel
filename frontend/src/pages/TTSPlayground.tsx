@@ -23,7 +23,40 @@ export const TTSPlayground: React.FC = () => {
     fetchTTSOptions();
   }, []);
 
+  useEffect(() => {
+    if (!selectedModel) return;
+    fetchVoicesForModel(selectedModel);
+  }, [selectedModel]);
+
+  const fetchVoicesForModel = async (modelId?: string) => {
+    try {
+      const qs = modelId ? `?model_id=${encodeURIComponent(modelId)}` : '';
+      const voicesRes = await fetchWithAuth(`/v1/voices${qs}`);
+      if (voicesRes.ok) {
+        const vData = await voicesRes.json();
+        const vList: Voice[] = vData.voices || [];
+        if (vList.length > 0) {
+          setVoices(vList);
+          setVoiceId((prev) => (prev && vList.some((v) => v.voice_id === prev) ? prev : vList[0].voice_id));
+          return;
+        }
+      }
+    } catch (err: any) {
+      console.error('Error fetching TTS voices:', err);
+    }
+    const defaultVoice: Voice = {
+      voice_id: 'af_heart',
+      name: 'Heart (Default)',
+      category: 'female',
+      gender: 'female',
+      settings: { speed: 1.0 },
+    };
+    setVoices([defaultVoice]);
+    setVoiceId('af_heart');
+  };
+
   const fetchTTSOptions = async () => {
+    let initialModel = '';
     try {
       // 1. Fetch TTS models
       const modelsRes = await fetchWithAuth('/v1/tts/models');
@@ -31,53 +64,14 @@ export const TTSPlayground: React.FC = () => {
         const mData = await modelsRes.json();
         if (mData.models && mData.models.length > 0) {
           setInstalledModels(mData.models);
-          setSelectedModel(mData.models[0].id);
+          initialModel = mData.models[0].id;
+          setSelectedModel(initialModel);
         }
-      }
-
-      // 2. Fetch extended voices with gender
-      const voicesRes = await fetchWithAuth('/v1/voices');
-      if (voicesRes.ok) {
-        const vData = await voicesRes.json();
-        const vList: Voice[] = vData.voices || [];
-        if (vList.length > 0) {
-          setVoices(vList);
-          setVoiceId((prev) => (prev && vList.some((v) => v.voice_id === prev) ? prev : vList[0].voice_id));
-        } else {
-          // Resident fallback default
-          const defaultVoice: Voice = {
-            voice_id: 'af_heart',
-            name: 'Heart (Resident)',
-            category: 'female',
-            gender: 'female',
-            settings: { speed: 1.0 },
-          };
-          setVoices([defaultVoice]);
-          setVoiceId('af_heart');
-        }
-      } else {
-        const defaultVoice: Voice = {
-          voice_id: 'af_heart',
-          name: 'Heart (Resident)',
-          category: 'female',
-          gender: 'female',
-          settings: { speed: 1.0 },
-        };
-        setVoices([defaultVoice]);
-        setVoiceId('af_heart');
       }
     } catch (err: any) {
-      console.error('Error fetching TTS options:', err);
-      const defaultVoice: Voice = {
-        voice_id: 'af_heart',
-        name: 'Heart (Resident)',
-        category: 'female',
-        gender: 'female',
-        settings: { speed: 1.0 },
-      };
-      setVoices([defaultVoice]);
-      setVoiceId('af_heart');
+      console.error('Error fetching TTS models:', err);
     }
+    await fetchVoicesForModel(initialModel || undefined);
   };
 
   const handlePreviewVoice = async (vId: string) => {
@@ -133,6 +127,7 @@ export const TTSPlayground: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({
           text,
+          model_id: selectedModel || undefined,
           voice_settings: { speed },
         }),
       });

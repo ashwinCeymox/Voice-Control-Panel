@@ -1,0 +1,122 @@
+"""Unit tests for Multi-Engine TTS (Phase 1-3): Kokoro, Pocket, Kitten, Qwen."""
+
+import pytest
+from unittest.mock import AsyncMock, patch
+from httpx import ASGITransport, AsyncClient, Response
+
+from app.core.config import settings
+from app.main import app
+from app.providers.localtts_client import LocalTTSClient, get_tts_gate
+from app.schemas.voice import Voice, VoiceSettings
+from app.services.model_registry import model_registry
+
+AUTH_HEADER = {"xi-api-key": settings.ADMIN_API_KEY}
+
+
+@pytest.mark.asyncio
+async def test_get_tts_gate_per_engine_concurrency():
+    gate_kokoro = await get_tts_gate("kokoro")
+    gate_pocket = await get_tts_gate("pocket")
+    gate_kokoro_2 = await get_tts_gate("KOKORO")
+
+    assert gate_kokoro is gate_kokoro_2
+    assert gate_kokoro is not gate_pocket
+    assert gate_kokoro._value == 2
+    assert gate_pocket._value == 1
+
+
+@pytest.mark.asyncio
+async def test_tts_models_returns_all_discovered_engines(monkeypatch):
+    monkeypatch.setattr(
+        model_registry,
+        "list_models",
+        AsyncMock(
+            return_value=[
+                {"id": "kokoro", "display_name": "Kokoro", "task": "tts", "available": True},
+                {"id": "pocket", "display_name": "Pocket TTS", "task": "tts", "available": True},
+                {"id": "kitten", "display_name": "KittenTTS", "task": "tts", "available": True},
+                {"id": "qwen", "display_name": "Qwen3-TTS", "task": "tts", "available": True},
+            ]
+        ),
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/v1/tts/models", headers=AUTH_HEADER)
+        assert resp.status_code == 200
+        ids = [m["id"] for m in resp.json()["models"]]
+        assert ids == ["kokoro", "pocket", "kitten", "qwen"]
+
+
+@pytest.mark.asyncio
+async def test_voices_endpoint_supports_non_kokoro_engine(monkeypatch):
+    from app.api import tts as tts_api
+
+    monkeypatch.setattr(model_registry, "probe_tts_engine", AsyncMock(return_value=(True, None)))
+    list_mock = AsyncMock(
+        return_value=[
+            Voice(
+                voice_id="pocket_en_1",
+                name="Pocket English",
+                category="female",
+                settings=VoiceSettings(speed=1.0),
+            )
+        ]
+    )
+    monkeypatch.setattr(tts_api.tts_client, "list_voices", list_mock)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/v1/voices?model_id=pocket", headers=AUTH_HEADER)
+        assert resp.status_code == 200
+        list_mock.assert_awaited_once_with(model_id="pocket")
+        voices = resp.json()["voices"]
+        assert len(voices) == 1
+        assert voices[0]["voice_id"] == "pocket_en_1"
+        assert voices[0]["engine"] == "pocket"
+        assert voices[0]["backend"] == "pocket"
+
+
+@pytest.mark.asyncio
+async def test_tts_stream_defaults_to_kokoro_and_allows_other_engines(monkeypatch):
+    from app.api import tts as tts_api
+
+    monkeypatch.setattr(model_registry, "probe_tts_engine", AsyncMock(return_value=(True, None)))
+    synth_mock = AsyncMock(return_value=b"\x00\x01" * 120)
+    monkeypatch.setattr(tts_api.tts_client, "synthesize_http", synth_mock)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Omitted model_id -> defaults to settings.LOCAL_TTS_MODEL ("kokoro")
+        r1 = await client.post(
+            "/v1/text-to-speech/af_heart/stream",
+            headers=AUTH_HEADER,
+            json={"text": "Hello world"},
+        )
+        assert r1.status_code == 200
+        assert synth_mock.call_args_list[-1].kwargs["model_id"] == "kokoro"
+
+        # 2. Explicit model_id="pocket"
+        r2 = await client.post(
+            "/v1/text-to-speech/pocket_en_1/stream",
+            headers=AUTH_HEADER,
+            json={"text": "Hello pocket", "model_id": "pocket"},
+        )
+        assert r2.status_code == 200
+        assert synth_mock.call_args_list[-1].kwargs["model_id"] == "pocket"
+
+        # 3. Preview with ?model_id=qwen
+        r3 = await client.post(
+            "/v1/voices/qwen_v1/preview?model_id=qwen",
+            headers=AUTH_HEADER,
+        )
+        assert r3.status_code == 200
+        assert synth_mock.call_args_list[-1].kwargs["model_id"] == "qwen"
+
+
+@pytest.mark.asyncio
+async def test_localtts_client_list_voices_returns_empty_when_unreachable():
+    LocalTTSClient._cached_voices = []
+    client = LocalTTSClient(http_base_url="http://127.0.0.1:59999")
+    voices = await client.list_voices(model_id="pocket")
+    assert voices == []
