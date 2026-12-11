@@ -14,9 +14,9 @@ from app.schemas.voice import Voice, VoiceSettings
 
 logger = logging.getLogger("voice_agent.providers.tts")
 
-# Global semaphore to serialize all synthesis requests to local-tts engine,
-# preventing concurrent Metal GPU command buffer collisions.
-_tts_gate = asyncio.Semaphore(1)
+# Global semaphore to guard concurrent synthesis requests to local-tts engine,
+# configurable via TTS_GATE_SIZE (1 in safe mode, higher in test mode).
+_tts_gate = asyncio.Semaphore(max(1, int(getattr(settings, "TTS_GATE_SIZE", 1))))
 
 
 class LocalTTSClient:

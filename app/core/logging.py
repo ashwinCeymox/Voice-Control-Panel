@@ -60,6 +60,15 @@ class RedactingFormatter(logging.Formatter):
         return redacted
 
 
+def _get_concurrency_profile() -> str:
+    try:
+        from app.core.config import settings
+
+        return getattr(settings, "CONCURRENCY_PROFILE", "safe")
+    except Exception:
+        return "safe"
+
+
 telemetry_logger = logging.getLogger("voice_agent.telemetry")
 
 
@@ -100,6 +109,7 @@ def log_request_telemetry(**fields: Any) -> Dict[str, Any]:
         "bytes_in": fields.get("bytes_in"),
         "bytes_out": fields.get("bytes_out"),
         "active_concurrency": fields.get("active_concurrency"),
+        "concurrency_profile": fields.get("concurrency_profile") or _get_concurrency_profile(),
         # TODO: Query pynvml / nvidia-smi or backend telemetry when GPU metrics are available
         "gpu_memory_used_mb": fields.get("gpu_memory_used_mb"),
         "gpu_memory_free_mb": fields.get("gpu_memory_free_mb"),

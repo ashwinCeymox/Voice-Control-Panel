@@ -291,6 +291,17 @@ async def voice_stream(
     session_turn_count = 0
     await SessionRepository.get_or_create_session(session_id, user)
     metrics_collector.inc_active_streams("voice")
+    logger.info(
+        json.dumps(
+            {
+                "event": "stream_opened",
+                "endpoint": "/v1/voice/stream",
+                "session_id": session_id,
+                "api_key_name": key_record.name if key_record else user,
+                "active_streams": metrics_collector._active_streams.get("voice", 0),
+            }
+        )
+    )
 
     # Resolve active agent on initial connect (may be overridden by session.start)
     agent = await _resolve_agent(None)
@@ -1197,6 +1208,19 @@ async def voice_stream(
             raise
     finally:
         metrics_collector.dec_active_streams("voice")
+        logger.info(
+            json.dumps(
+                {
+                    "event": "stream_closed",
+                    "endpoint": "/v1/voice/stream",
+                    "session_id": session_id,
+                    "api_key_name": key_record.name if key_record else user,
+                    "duration_s": round(time.time() - session_start_time, 2),
+                    "reason": "client_disconnect",
+                    "active_streams": metrics_collector._active_streams.get("voice", 0),
+                }
+            )
+        )
         if stream_task and not stream_task.done():
             stream_task.cancel()
         if current_turn_task and not current_turn_task.done():

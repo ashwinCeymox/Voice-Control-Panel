@@ -516,7 +516,20 @@ async def websocket_stream(
                 return
 
         admitted_limit = min(int(calib_data.get("admitted_streams", 0)), settings.STREAMING_BRIDGE_MAX_STREAMS)
-        if not local_sched.can_admit(admitted_limit, len(active_sessions)):
+        current_active = len(active_sessions)
+        if not local_sched.can_admit(admitted_limit, current_active):
+            logger.warning(
+                json.dumps(
+                    {
+                        "event": "bridge_rejected",
+                        "reason": "BRIDGE_BUSY",
+                        "active": current_active,
+                        "limit": admitted_limit,
+                        "max": settings.STREAMING_BRIDGE_MAX_STREAMS,
+                        "retry_after_ms": 2000,
+                    }
+                )
+            )
             await send_event({
                 "type": "error",
                 "code": "BRIDGE_BUSY",
@@ -525,6 +538,18 @@ async def websocket_stream(
             })
             await websocket.close(code=1013)
             return
+
+        logger.info(
+            json.dumps(
+                {
+                    "event": "bridge_admitted",
+                    "stream_id": stream_id,
+                    "active": current_active + 1,
+                    "limit": admitted_limit,
+                    "max": settings.STREAMING_BRIDGE_MAX_STREAMS,
+                }
+            )
+        )
 
         if active_engine is None:
             active_engine = _build_default_engine()

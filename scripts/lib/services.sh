@@ -518,8 +518,48 @@ start_frontend_dev() {
     log_ok "Vite Frontend dev server started (PID: $(cat "${RUN_DIR}/frontend.pid"))"
 }
 
+# Select concurrency mode (Safe Mode vs Test Mode)
+select_concurrency_mode() {
+    if [ -z "${CONCURRENCY_MODE:-}" ] && [ -t 0 ]; then
+        echo ""
+        echo "Select concurrency mode:"
+        echo "  [1] Safe Mode   — single session (default, stable)"
+        echo "  [2] Test Mode   — up to 6 concurrent interviews (testing)"
+        echo ""
+        read -r -p "Enter choice [1/2] (default: 1): " CONCURRENCY_MODE
+    fi
+    CONCURRENCY_MODE="${CONCURRENCY_MODE:-1}"
+
+    if [ "${CONCURRENCY_MODE}" = "2" ]; then
+        echo "→ Test Mode: multi-session concurrency enabled (max 6 interviews)"
+        export CONCURRENCY_PROFILE="test"
+        export TTS_GATE_SIZE=3
+        export BRIDGE_ADMITTED_STREAMS=6
+        export STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS=6
+        export BRIDGE_MAX_STREAMS=6
+        export STREAMING_BRIDGE_MAX_STREAMS=6
+        export STT_BACKEND_CAP=8
+        export STT_PER_KEY_CAP=8
+        export LLM_BACKEND_CAP=8
+        export LLM_PER_KEY_CAP=8
+        export TTS_BACKEND_CAP=8
+        export TTS_PER_KEY_CAP=8
+        export STREAM_BACKEND_CAP=8
+        export STREAM_PER_KEY_CAP=8
+        export VOICE_BACKEND_CAP=8
+        export VOICE_PER_KEY_CAP=8
+    else
+        echo "→ Safe Mode: single session"
+        export CONCURRENCY_PROFILE="safe"
+        export TTS_GATE_SIZE=1
+        export BRIDGE_ADMITTED_STREAMS=1
+        export BRIDGE_MAX_STREAMS=5
+    fi
+}
+
 # Start all services
 start_services() {
+    select_concurrency_mode
     start_localai
     start_local_tts
     start_streaming_stt

@@ -92,6 +92,56 @@ async def _prewarm_models():
 async def lifespan(app: FastAPI):
     # Startup
     setup_logging()
+    from app.core.limits import llm_limiter, stream_limiter, stt_limiter, tts_limiter
+
+    logger.info("=== Concurrency Profile: %s ===", settings.CONCURRENCY_PROFILE)
+    logger.info("    TTS gate size: %d", settings.TTS_GATE_SIZE)
+    logger.info(
+        "    Bridge admitted streams: %d",
+        settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS,
+    )
+    logger.info("    Bridge max streams: %d", settings.STREAMING_BRIDGE_MAX_STREAMS)
+    logger.info(
+        "    Backend limiter caps: STT=%d, LLM=%d, TTS=%d, STREAM=%d",
+        stt_limiter.backend_cap,
+        llm_limiter.backend_cap,
+        tts_limiter.backend_cap,
+        stream_limiter.backend_cap,
+    )
+
+    try:
+        import subprocess
+
+        vram_res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.used,memory.free,memory.total,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if vram_res.returncode == 0 and vram_res.stdout.strip():
+            first_gpu = vram_res.stdout.strip().splitlines()[0]
+            used, free, total, util = [p.strip() for p in first_gpu.split(",")]
+            logger.info("=== VRAM Status ===")
+            logger.info(
+                "GPU VRAM: %sMB used / %sMB free / %sMB total | Utilization: %s%%",
+                used,
+                free,
+                total,
+                util,
+            )
+            if int(free) < 2000:
+                logger.warning(
+                    "LOW VRAM: only %sMB free — concurrent sessions may OOM",
+                    free,
+                )
+    except FileNotFoundError:
+        logger.debug("nvidia-smi not available, skipping VRAM check")
+    except Exception as vram_exc:
+        logger.debug("VRAM check skipped: %s", vram_exc)
     env = settings.ENVIRONMENT.lower()
     if env not in ("development", "staging", "production"):
         raise RuntimeError(

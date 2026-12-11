@@ -236,6 +236,18 @@ async def audio_transcription_stream(
     req_model_str: Optional[str] = None
     session_model: Optional[str] = None
     metrics_collector.inc_active_streams("stt")
+    close_reason = "client_disconnect"
+    logger.info(
+        json.dumps(
+            {
+                "event": "stream_opened",
+                "endpoint": "/v1/audio/transcriptions/stream",
+                "api_key_name": key_record.name,
+                "active_streams": metrics_collector._active_streams.get("stt", 0),
+                "admitted_limit": settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS,
+            }
+        )
+    )
 
     # 4. Stream handling with limiter
     try:
@@ -423,8 +435,10 @@ async def audio_transcription_stream(
                     break
 
     except WebSocketDisconnect:
+        close_reason = "client_disconnect"
         logger.debug("Client disconnected from streaming STT")
     except AppError as ae:
+        close_reason = "error"
         final_status_code = ae.status_code
         finish_reason = "error"
         error_code = ae.code
@@ -442,6 +456,7 @@ async def audio_transcription_stream(
         except Exception:
             pass
     except Exception as e:
+        close_reason = "error"
         final_status_code = 500
         finish_reason = "error"
         error_code = "STREAMING_ERROR"
@@ -460,6 +475,18 @@ async def audio_transcription_stream(
     finally:
         metrics_collector.dec_active_streams("stt")
         dur_ms = (time.time() - start_t) * 1000.0
+        logger.info(
+            json.dumps(
+                {
+                    "event": "stream_closed",
+                    "endpoint": "/v1/audio/transcriptions/stream",
+                    "api_key_name": key_record.name,
+                    "duration_s": round(dur_ms / 1000.0, 2),
+                    "reason": close_reason,
+                    "active_streams": metrics_collector._active_streams.get("stt", 0),
+                }
+            )
+        )
         audio_sec = round(total_audio_bytes / 32000.0, 2)
         audio_input_ms = round((total_audio_bytes / 32000.0) * 1000.0, 2)
         rtf = round(dur_ms / audio_input_ms, 4) if audio_input_ms > 0 else None
