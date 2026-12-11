@@ -76,6 +76,7 @@ async def get_usage_requests(
         None, description="Filter by actor type: key, admin, system"
     ),
     model: Optional[str] = Query(None, description="Filter by model ID"),
+    session_id: Optional[str] = Query(None, description="Filter by voice session ID"),
     export: Optional[str] = Query(None, description="Set to 'csv' to download as CSV"),
     admin: ApiKeyRecord = Depends(require_admin_key),
 ) -> Any:
@@ -89,6 +90,7 @@ async def get_usage_requests(
             since=since,
             actor_type=actor_type,
             model=model,
+            session_id=session_id,
         )
         return Response(
             content=csv_content,
@@ -109,6 +111,7 @@ async def get_usage_requests(
         since=since,
         actor_type=actor_type,
         model=model,
+        session_id=session_id,
     )
 
 

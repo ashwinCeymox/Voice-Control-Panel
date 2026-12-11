@@ -78,6 +78,10 @@ async def record_usage_event(
     request_id: Optional[str] = None,
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
+    turn_number: Optional[int] = None,
+    turn_phase: Optional[str] = None,
+    total_turns: Optional[int] = None,
+    end_reason: Optional[str] = None,
     stage: Optional[str] = None,
     engine: Optional[str] = None,
     quantization: Optional[str] = None,
@@ -201,7 +205,8 @@ async def record_usage_event(
                     ts, key_id, profile_id, endpoint, model, status,
                     latency_ms, ttfb_ms, input_units, output_units,
                     bytes_in, bytes_out, error_code, actor_type, key_name, profile_name,
-                    request_id, session_id, turn_id, stage, engine, quantization, device,
+                    request_id, session_id, turn_id, turn_number, turn_phase, total_turns, end_reason,
+                    stage, engine, quantization, device,
                     streaming, finish_reason, queue_wait_ms, model_load_ms, rtf,
                     audio_input_ms, audio_output_ms, sample_rate_hz,
                     prompt_tokens, cached_tokens, completion_tokens, tokens_per_sec,
@@ -209,7 +214,7 @@ async def record_usage_event(
                     voice, audio_format, active_concurrency,
                     gpu_memory_used_mb, gpu_memory_free_mb, gpu_utilization_pct, error_message
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -231,6 +236,10 @@ async def record_usage_event(
                     request_id,
                     session_id,
                     turn_id,
+                    turn_number,
+                    turn_phase,
+                    total_turns,
+                    end_reason,
                     stage,
                     engine,
                     quantization,
@@ -604,6 +613,7 @@ class UsageService:
         since: Optional[Any] = None,
         actor_type: Optional[str] = None,
         model: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Query request events with actor attribution, key name snapshots, and zero 'None' values."""
         where_clauses = []
@@ -631,6 +641,9 @@ class UsageService:
         if model:
             where_clauses.append("ue.model = ?")
             params.append(model)
+        if session_id:
+            where_clauses.append("ue.session_id = ?")
+            params.append(session_id)
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
@@ -642,7 +655,8 @@ class UsageService:
                    COALESCE(ue.profile_name, p.name, '—'),
                    ue.endpoint, ue.model, ue.status, ue.latency_ms, ue.ttfb_ms,
                    ue.input_units, ue.output_units, ue.bytes_in, ue.bytes_out, ue.error_code,
-                   COALESCE(ue.actor_type, CASE WHEN ue.key_id IS NOT NULL THEN 'key' ELSE 'system' END)
+                   COALESCE(ue.actor_type, CASE WHEN ue.key_id IS NOT NULL THEN 'key' ELSE 'system' END),
+                   ue.session_id, ue.turn_number, ue.turn_phase, ue.total_turns, ue.end_reason
             FROM usage_events ue
             LEFT JOIN api_keys k ON ue.key_id = k.id
             LEFT JOIN profiles p ON ue.profile_id = p.id
@@ -688,6 +702,11 @@ class UsageService:
                     "bytes_out": r[14] or 0,
                     "error_code": r[15],
                     "actor_type": r[16] or "key",
+                    "session_id": r[17],
+                    "turn_number": r[18],
+                    "turn_phase": r[19],
+                    "total_turns": r[20],
+                    "end_reason": r[21],
                 }
             )
 
@@ -804,6 +823,7 @@ class UsageService:
         since: Optional[Any] = None,
         actor_type: Optional[str] = None,
         model: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> str:
         """Generate CSV string of request events (strictly no secret keys, prompt, or audio content)."""
         data = await UsageService.get_requests_log(
@@ -816,6 +836,7 @@ class UsageService:
             since=since,
             actor_type=actor_type,
             model=model,
+            session_id=session_id,
         )
 
         output = io.StringIO()
@@ -824,6 +845,11 @@ class UsageService:
             [
                 "id",
                 "timestamp_iso",
+                "session_id",
+                "turn_number",
+                "turn_phase",
+                "total_turns",
+                "end_reason",
                 "key_id",
                 "key_name",
                 "profile_id",
@@ -847,6 +873,11 @@ class UsageService:
                 [
                     item["id"],
                     item["timestamp_iso"],
+                    item.get("session_id") or "",
+                    item.get("turn_number") if item.get("turn_number") is not None else "",
+                    item.get("turn_phase") or "",
+                    item.get("total_turns") if item.get("total_turns") is not None else "",
+                    item.get("end_reason") or "",
                     item.get("key_id") or "",
                     item.get("key_name", "System"),
                     item.get("profile_id") or "",

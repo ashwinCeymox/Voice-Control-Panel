@@ -22,6 +22,11 @@ interface RequestLogItem {
   bytes_in: number;
   bytes_out: number;
   error_code?: string;
+  session_id?: string | null;
+  turn_number?: number | null;
+  turn_phase?: string | null;
+  total_turns?: number | null;
+  end_reason?: string | null;
 }
 
 interface RequestLogResponse {
@@ -45,6 +50,7 @@ export const RequestLog: React.FC = () => {
   const [filterSince, setFilterSince] = useState<string>('24h');
   const [filterActorType, setFilterActorType] = useState<string>('');
   const [filterModel, setFilterModel] = useState<string>('');
+  const [filterSessionId, setFilterSessionId] = useState<string>('');
 
   const loadRequests = async () => {
     setLoading(true);
@@ -56,6 +62,7 @@ export const RequestLog: React.FC = () => {
       if (filterSince) query += `&since=${filterSince}`;
       if (filterActorType) query += `&actor_type=${filterActorType}`;
       if (filterModel) query += `&model=${encodeURIComponent(filterModel)}`;
+      if (filterSessionId) query += `&session_id=${encodeURIComponent(filterSessionId.trim())}`;
 
       const data = await fetchAdminJson<RequestLogResponse>(query);
       setItems(data.items || []);
@@ -69,7 +76,7 @@ export const RequestLog: React.FC = () => {
 
   useEffect(() => {
     loadRequests();
-  }, [offset, filterEndpoint, filterStatus, filterSince, filterActorType, filterModel]);
+  }, [offset, filterEndpoint, filterStatus, filterSince, filterActorType, filterModel, filterSessionId]);
 
   const handleExportCsv = () => {
     const adminKey = getAdminApiKey();
@@ -79,6 +86,7 @@ export const RequestLog: React.FC = () => {
     if (filterSince) url += `&since=${filterSince}`;
     if (filterActorType) url += `&actor_type=${filterActorType}`;
     if (filterModel) url += `&model=${encodeURIComponent(filterModel)}`;
+    if (filterSessionId) url += `&session_id=${encodeURIComponent(filterSessionId.trim())}`;
 
     // Direct fetch with download
     fetch(url, {
@@ -221,6 +229,18 @@ export const RequestLog: React.FC = () => {
           className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 outline-none w-32 placeholder:text-slate-600"
         />
 
+        {/* Session ID filter */}
+        <input
+          type="text"
+          placeholder="Filter session (vs-...)"
+          value={filterSessionId}
+          onChange={(e) => {
+            setOffset(0);
+            setFilterSessionId(e.target.value);
+          }}
+          className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 outline-none w-40 font-mono text-[11px] placeholder:text-slate-600"
+        />
+
         <div className="ml-auto text-slate-500 font-mono text-[11px]">
           Showing {items.length} of {total} events
         </div>
@@ -240,6 +260,8 @@ export const RequestLog: React.FC = () => {
               <tr>
                 <th className="py-3 px-4">Time</th>
                 <th className="py-3 px-4">Key / Profile</th>
+                <th className="py-3 px-4">Session</th>
+                <th className="py-3 px-4">Turn</th>
                 <th className="py-3 px-4">Endpoint</th>
                 <th className="py-3 px-4">Model</th>
                 <th className="py-3 px-4">Status</th>
@@ -251,7 +273,7 @@ export const RequestLog: React.FC = () => {
             <tbody className="divide-y divide-slate-900/60 font-mono text-[11px]">
               {items.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-500 font-sans">
+                  <td colSpan={10} className="py-12 text-center text-slate-500 font-sans">
                     No requests found matching current filters.
                   </td>
                 </tr>
@@ -287,6 +309,35 @@ export const RequestLog: React.FC = () => {
                       <td className="py-2.5 px-4 whitespace-nowrap">
                         <div className="text-slate-200 font-sans font-medium">{keyLabel}</div>
                         <div className="text-[10px] text-slate-500">{profileLabel}</div>
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        {item.session_id ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOffset(0);
+                              setFilterSessionId(item.session_id || '');
+                            }}
+                            title={`Filter by ${item.session_id}`}
+                            className="px-1.5 py-0.5 rounded bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 hover:bg-indigo-500/20 text-[10px] font-mono"
+                          >
+                            {item.session_id.length > 12 ? `${item.session_id.slice(0, 11)}…` : item.session_id}
+                          </button>
+                        ) : (
+                          <span className="text-slate-600">—</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap text-slate-400">
+                        {item.turn_number !== null && item.turn_number !== undefined ? (
+                          <span>
+                            #{item.turn_number}
+                            {item.turn_phase ? ` (${item.turn_phase})` : ''}
+                          </span>
+                        ) : item.total_turns !== null && item.total_turns !== undefined ? (
+                          <span className="text-slate-500">{item.total_turns} turns</span>
+                        ) : (
+                          <span className="text-slate-600">—</span>
+                        )}
                       </td>
                       <td className="py-2.5 px-4 font-sans text-slate-300 truncate max-w-[200px]" title={item.endpoint}>
                         {item.endpoint}

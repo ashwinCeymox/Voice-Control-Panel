@@ -286,9 +286,14 @@ async def voice_stream(
 
     await websocket.accept()
 
-    session_id = str(uuid.uuid4())
+    session_id = f"vs-{uuid.uuid4()}"
     session_start_time = time.time()
+    ws_connect_mono = time.monotonic()
     session_turn_count = 0
+    session_bytes_in = 0
+    session_bytes_out = 0
+    session_first_tts_ttfb_ms: Optional[float] = None
+    session_end_reason = "completed"
     await SessionRepository.get_or_create_session(session_id, user)
     metrics_collector.inc_active_streams("voice")
     logger.info(
@@ -415,6 +420,12 @@ async def voice_stream(
             tts_voice_id = tts_cfg.get("voice_id")
             tts_speed = tts_cfg.get("speed")
             tts_engine = tts_cfg.get("engine")
+
+        turn_number = session_turn_count + 1
+        turn_start_mono = time.monotonic()
+        stt_start_mono = turn_start_mono
+        stt_bytes_in = len(utterance_bytes) if utterance_bytes else 0
+        session_bytes_in += stt_bytes_in
 
         try:
             # Step A: STT
@@ -561,6 +572,34 @@ async def voice_stream(
                 transcript = transcript_resp.text or "Nothing heard"
 
             # Emit transcript event
+            stt_latency_ms = round((time.monotonic() - stt_start_mono) * 1000.0, 2)
+            try:
+                from app.services.usage_service import record_usage_event
+
+                await record_usage_event(
+                    endpoint="/v1/audio/transcriptions/stream" if streaming_transcript is not None else "/v1/audio/transcriptions",
+                    status=200,
+                    latency_ms=stt_latency_ms,
+                    key_id=key_record.id if key_record else None,
+                    profile_id=key_record.profile_id if key_record else None,
+                    key_name=key_record.name if key_record else user,
+                    model=stt_model or settings.LOCALAI_STT_MODEL,
+                    ttfb_ms=stt_latency_ms,
+                    input_units=round(stt_bytes_in / 32000.0, 2),
+                    output_units=round(stt_bytes_in / 32000.0, 2),
+                    bytes_in=stt_bytes_in,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    turn_number=turn_number,
+                    turn_phase="stt",
+                    stage="STT",
+                    streaming=streaming_transcript is not None,
+                    finish_reason="stop",
+                    sample_rate_hz=16000,
+                    output_characters=len(transcript or ""),
+                )
+            except Exception:
+                pass
             await websocket.send_text(
                 TranscriptCompletedEvent(
                     turn_id=turn_id, text=transcript
@@ -664,15 +703,25 @@ async def voice_stream(
             chunker = TextChunker()
             full_response_text = ""
             audio_started_sent = False
+            llm_start_mono = time.monotonic()
+            llm_end_mono = llm_start_mono
+            llm_ttfb_ms: Optional[float] = None
+            llm_tokens = 0
+            tts_start_mono = time.monotonic()
+            tts_ttfb_ms: Optional[float] = None
+            tts_bytes_out = 0
 
             from app.services.streaming_bridge_client import voice_signal_manager
             async with voice_signal_manager.track_voice_busy():
                 async def phrase_generator():
-                    nonlocal full_response_text
+                    nonlocal full_response_text, llm_ttfb_ms, llm_tokens, llm_end_mono
                     try:
                         async for delta in orchestrator.llm.stream_tokens(
                             messages=llm_messages, **llm_kwargs
                         ):
+                            if llm_ttfb_ms is None:
+                                llm_ttfb_ms = round((time.monotonic() - llm_start_mono) * 1000.0, 2)
+                            llm_tokens += 1
                             full_response_text += delta
                             # Send text delta to client
                             await websocket.send_text(
@@ -688,6 +737,7 @@ async def voice_stream(
                         final_chunk = chunker.flush()
                         if final_chunk:
                             yield final_chunk
+                        llm_end_mono = time.monotonic()
                     except Exception as llm_exc:
                         logger.error(
                             "LLM failure (localai) for turn %s: %s", turn_id, str(llm_exc)
@@ -712,10 +762,14 @@ async def voice_stream(
                     tts_kwargs["model_id"] = tts_engine
 
                 try:
+                    tts_start_mono = time.monotonic()
                     async for pcm_chunk in orchestrator.tts.stream_synthesis_ws(
                         phrase_generator(), **tts_kwargs
                     ):
                         if not audio_started_sent:
+                            tts_ttfb_ms = round((time.monotonic() - tts_start_mono) * 1000.0, 2)
+                            if session_first_tts_ttfb_ms is None:
+                                session_first_tts_ttfb_ms = round((time.monotonic() - ws_connect_mono) * 1000.0, 2)
                             await websocket.send_text(
                                 AudioStartedEvent(
                                     turn_id=turn_id,
@@ -727,6 +781,8 @@ async def voice_stream(
                             audio_started_sent = True
 
                         # Send binary PCM frame to client
+                        tts_bytes_out += len(pcm_chunk)
+                        session_bytes_out += len(pcm_chunk)
                         await websocket.send_bytes(pcm_chunk)
                 except asyncio.CancelledError:
                     raise
@@ -754,6 +810,93 @@ async def voice_stream(
                 session_id, "assistant", full_response_text
             )
             session_turn_count += 1
+            llm_latency_ms = round(max(0.0, (llm_end_mono - llm_start_mono) * 1000.0), 2)
+            tts_latency_ms = round((time.monotonic() - tts_start_mono) * 1000.0, 2)
+            total_turn_latency_ms = round((time.monotonic() - turn_start_mono) * 1000.0, 2)
+            used_llm_model = llm_model or settings.LOCALAI_LLM_MODEL
+            used_tts_model = tts_engine or settings.LOCAL_TTS_MODEL
+            used_tts_voice = tts_voice_id or settings.LOCAL_TTS_VOICE_ID
+            est_prompt_tokens = max(
+                1, sum(len(str(m.get("content", ""))) for m in llm_messages) // 4
+            )
+            try:
+                from app.core.logging import format_iso_timestamp
+                from app.services.usage_service import record_usage_event
+
+                await record_usage_event(
+                    endpoint="/v1/chat/completions",
+                    status=200,
+                    latency_ms=llm_latency_ms,
+                    key_id=key_record.id if key_record else None,
+                    profile_id=key_record.profile_id if key_record else None,
+                    key_name=key_record.name if key_record else user,
+                    model=used_llm_model,
+                    ttfb_ms=llm_ttfb_ms,
+                    input_units=float(est_prompt_tokens),
+                    output_units=float(llm_tokens),
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    turn_number=turn_number,
+                    turn_phase="llm",
+                    stage="LLM",
+                    engine="llama.cpp",
+                    streaming=True,
+                    finish_reason="stop",
+                    prompt_tokens=est_prompt_tokens,
+                    completion_tokens=llm_tokens,
+                )
+                await record_usage_event(
+                    endpoint=f"/v1/text-to-speech/{used_tts_voice}/stream",
+                    status=200,
+                    latency_ms=tts_latency_ms,
+                    key_id=key_record.id if key_record else None,
+                    profile_id=key_record.profile_id if key_record else None,
+                    key_name=key_record.name if key_record else user,
+                    model=used_tts_model,
+                    ttfb_ms=tts_ttfb_ms,
+                    input_units=round(tts_bytes_out / 48000.0, 2),
+                    output_units=round(tts_bytes_out / 48000.0, 2),
+                    bytes_in=len(full_response_text.encode("utf-8")),
+                    bytes_out=tts_bytes_out,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    turn_number=turn_number,
+                    turn_phase="tts",
+                    stage="TTS",
+                    engine=used_tts_model,
+                    streaming=True,
+                    finish_reason="stop",
+                    sample_rate_hz=24000,
+                    input_characters=len(full_response_text),
+                    voice=used_tts_voice,
+                    audio_format="pcm_s16le",
+                )
+                logger.info(
+                    json.dumps(
+                        {
+                            "event": "voice_turn_complete",
+                            "session_id": session_id,
+                            "turn_number": turn_number,
+                            "timestamp_ist": format_iso_timestamp(),
+                            "stt_latency_ms": stt_latency_ms,
+                            "llm_latency_ms": llm_latency_ms,
+                            "tts_latency_ms": tts_latency_ms,
+                            "total_turn_latency_ms": total_turn_latency_ms,
+                            "transcript": transcript,
+                            "response_preview": (
+                                full_response_text[:80] + "..."
+                                if len(full_response_text) > 80
+                                else full_response_text
+                            ),
+                            "stt_model": stt_model or settings.LOCALAI_STT_MODEL,
+                            "llm_model": used_llm_model,
+                            "tts_model": used_tts_model,
+                            "tts_voice": used_tts_voice,
+                        }
+                    )
+                )
+            except Exception:
+                pass
             await websocket.send_text(
                 TurnCompletedEvent(turn_id=turn_id).model_dump_json()
             )
@@ -1200,12 +1343,18 @@ async def voice_stream(
                             )
 
     except WebSocketDisconnect:
+        session_end_reason = "client_disconnect"
         logger.info("Client disconnected from WebSocket session %s", session_id)
     except RuntimeError as exc:
         if "disconnect" in str(exc).lower():
+            session_end_reason = "client_disconnect"
             logger.info("Client disconnected from WebSocket session %s", session_id)
         else:
+            session_end_reason = "error"
             raise
+    except Exception:
+        session_end_reason = "error"
+        raise
     finally:
         metrics_collector.dec_active_streams("voice")
         logger.info(
@@ -1216,7 +1365,7 @@ async def voice_stream(
                     "session_id": session_id,
                     "api_key_name": key_record.name if key_record else user,
                     "duration_s": round(time.time() - session_start_time, 2),
-                    "reason": "client_disconnect",
+                    "reason": session_end_reason,
                     "active_streams": metrics_collector._active_streams.get("voice", 0),
                 }
             )
@@ -1226,7 +1375,7 @@ async def voice_stream(
         if current_turn_task and not current_turn_task.done():
             current_turn_task.cancel()
         orchestrator.cancel_stream_task(session_id)
-        if key_record and key_record.id and not key_record.id.startswith("ticket-"):
+        if key_record and key_record.id:
             try:
                 import anyio
 
@@ -1237,7 +1386,19 @@ async def voice_stream(
                         endpoint="/v1/voice/stream",
                         duration_ms=duration_ms,
                         tokens_or_seconds=float(session_turn_count),
-                        status=200,
+                        status=200 if session_end_reason != "error" else 500,
+                        ttfb_ms=session_first_tts_ttfb_ms,
+                        model="voice-pipeline",
+                        profile_id=key_record.profile_id,
+                        key_name=key_record.name or user,
+                        bytes_in=session_bytes_in,
+                        bytes_out=session_bytes_out,
+                        session_id=session_id,
+                        total_turns=session_turn_count,
+                        end_reason=session_end_reason,
+                        stage="VOICE",
+                        streaming=True,
+                        finish_reason=session_end_reason,
                     )
             except BaseException as exc:
                 logger.error("Logging usage error: %s", exc)

@@ -126,6 +126,10 @@ async def chat_completions(
                     residency_manager.track_request_end(target_model)
                     dur_ms = (time.time() - start_t) * 1000.0
                     tps = round(token_count / (dur_ms / 1000.0), 2) if dur_ms > 0 and token_count > 0 else None
+                    est_prompt_tokens = max(
+                        1,
+                        sum(len(str(m.content or "")) for m in request.messages) // 4,
+                    )
                     await KeyManager.log_usage(
                         key.id,
                         "/v1/chat/completions",
@@ -136,11 +140,14 @@ async def chat_completions(
                         model=target_model,
                         profile_id=key.profile_id,
                         key_name=key.name,
+                        input_units=float(est_prompt_tokens),
+                        output_units=float(token_count),
                         stage="LLM",
                         engine="llama.cpp",
                         streaming=True,
                         finish_reason=finish_reason,
                         queue_wait_ms=lease.queue_wait_ms,
+                        prompt_tokens=est_prompt_tokens,
                         completion_tokens=int(token_count),
                         tokens_per_sec=tps,
                         bytes_out=bytes_out,
@@ -169,6 +176,11 @@ async def chat_completions(
             residency_manager.track_request_end(target_model)
             dur_ms = (time.time() - start_t) * 1000.0
             gen_tokens = completion_tokens if completion_tokens is not None else token_count
+            in_tokens = (
+                prompt_tokens
+                if prompt_tokens is not None
+                else max(1, sum(len(str(m.content or "")) for m in request.messages) // 4)
+            )
             tps = round(gen_tokens / (dur_ms / 1000.0), 2) if dur_ms > 0 and gen_tokens else None
             await KeyManager.log_usage(
                 key.id,
@@ -179,13 +191,15 @@ async def chat_completions(
                 model=target_model,
                 profile_id=key.profile_id,
                 key_name=key.name,
+                input_units=float(in_tokens),
+                output_units=float(gen_tokens),
                 stage="LLM",
                 engine="llama.cpp",
                 streaming=False,
                 finish_reason=finish_reason,
                 queue_wait_ms=lease.queue_wait_ms,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
+                prompt_tokens=in_tokens,
+                completion_tokens=int(gen_tokens),
                 tokens_per_sec=tps,
                 active_concurrency=lease.active_concurrency,
                 error_code=error_code,

@@ -123,6 +123,7 @@ async def text_to_speech_stream(
                     dur_ms,
                     audio_sec,
                     status_code,
+                    ttfb_ms=round(dur_ms, 2) if pcm_bytes else None,
                     model=target_engine,
                     profile_id=key.profile_id,
                     key_name=key.name,

@@ -899,6 +899,8 @@ class KeyManager:
         profile_id: Optional[str] = None,
         key_name: Optional[str] = None,
         profile_name: Optional[str] = None,
+        input_units: Optional[float] = None,
+        output_units: Optional[float] = None,
         **telemetry: Any,
     ) -> None:
         """Record usage activity in database without logging request text, prompt, or audio content."""
@@ -920,8 +922,20 @@ class KeyManager:
         try:
             from app.services.usage_service import record_usage_event
 
-            in_u = tokens_or_seconds if "chat" not in endpoint else 0.0
-            out_u = tokens_or_seconds
+            if input_units is not None:
+                in_u = float(input_units)
+            elif "chat" in endpoint:
+                in_u = float(telemetry.get("prompt_tokens") or 0.0)
+            else:
+                in_u = tokens_or_seconds
+
+            if output_units is not None:
+                out_u = float(output_units)
+            elif "chat" in endpoint and telemetry.get("completion_tokens") is not None:
+                out_u = float(telemetry.get("completion_tokens") or 0.0)
+            else:
+                out_u = tokens_or_seconds
+
             await record_usage_event(
                 endpoint=endpoint,
                 status=status,
