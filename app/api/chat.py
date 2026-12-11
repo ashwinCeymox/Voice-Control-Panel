@@ -24,39 +24,8 @@ async def chat_completions(
     target_model = request.model or settings.LOCALAI_LLM_MODEL
     await KeyManager.check_quota(key, cost_type="tokens")
     KeyManager.check_model_allowed(key, target_model)
-    if settings.LOCALAI_ALLOWED_LLM_MODELS:
-        allowed = [
-            m.strip()
-            for m in settings.LOCALAI_ALLOWED_LLM_MODELS.split(",")
-            if m.strip()
-        ]
-        from app.core.model_matching import is_model_allowed
 
-        if not is_model_allowed(target_model, allowed):
-            raise BadRequestError(
-                f"Model '{target_model}' is not in allowed models list: {allowed}"
-            )
-
-    # Validate model task against regi
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # 
-    # stry (honest error mapping for wrong-type models)
+    # Validate model task against registry (honest error mapping for wrong-type models)
     from app.services.model_registry import model_registry
 
     all_models = await model_registry.list_models(include_unclassified=True)
