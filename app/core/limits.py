@@ -1,6 +1,7 @@
 """
 Backend concurrency semaphores, per-key concurrency caps, and request queue management.
-Enforces HTTP 429 (per-key) and HTTP 503 with Retry-After (global backend capacity).
+Global limiters auto-configure from hardware (uncapped on GPU, conservative on Mac MPS)
+and queue gracefully under load up to queue_timeout before returning 503 Retry-After.
 """
 
 import asyncio
@@ -10,8 +11,9 @@ import json
 import logging
 import os
 import time
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 from fastapi import status
+from app.core.capacity import resolve_runtime_capacity
 from app.core.errors import AppError
 
 logger = logging.getLogger("voice_agent.limits")
@@ -51,20 +53,31 @@ class BackendOverloadedError(AppError):
 class BackendLimiter:
     def __init__(
         self,
-        backend_cap: int = 5,
-        per_key_cap: int = 5,
-        queue_timeout: float = 5.0,
+        backend_cap: Optional[int] = None,
+        per_key_cap: Optional[int] = None,
+        queue_timeout: float = 30.0,
         name: str = "generic",
     ):
         self.name = name
-        self.backend_cap = backend_cap
-        self.per_key_cap = per_key_cap
+        self.backend_cap = backend_cap if (backend_cap is not None and backend_cap > 0) else None
+        self.per_key_cap = per_key_cap if (per_key_cap is not None and per_key_cap > 0) else None
         self.queue_timeout = queue_timeout
-        self._semaphore = asyncio.Semaphore(backend_cap)
+        self._semaphore = (
+            asyncio.Semaphore(self.backend_cap)
+            if self.backend_cap is not None
+            else None
+        )
         self._key_counts: Dict[str, int] = {}
         self._active_total: int = 0
         self._waiters: int = 0
         self._lock = asyncio.Lock()
+
+    def stats(self) -> Dict[str, Any]:
+        return {
+            "active_requests": self._active_total,
+            "queued": self._waiters,
+            "cap": self.backend_cap,
+        }
 
     @asynccontextmanager
     async def acquire(
@@ -74,35 +87,53 @@ class BackendLimiter:
         max_concurrent: int = None,
         request_id: Optional[str] = None,
     ):
-        cap = max_concurrent if max_concurrent is not None else self.per_key_cap
         limiter_name = self.name if self.name != "generic" else f"{backend}_limiter"
 
-        # 1. Check per-key limit
-        async with self._lock:
-            current = self._key_counts.get(key_id, 0)
-            if current >= cap:
-                logger.warning(
-                    json.dumps(
-                        {
-                            "event": "limiter_rejected",
-                            "limiter": limiter_name,
-                            "request_id": request_id,
-                            "reason": "per_key_cap_exceeded",
-                            "active": self._active_total,
-                            "cap": self.backend_cap,
-                            "per_key_cap": cap,
-                        }
+        # 1. Check per-key limit only when per_key_cap is explicitly configured
+        if self.per_key_cap is not None:
+            cap = max_concurrent if max_concurrent is not None else self.per_key_cap
+            async with self._lock:
+                current = self._key_counts.get(key_id, 0)
+                if current >= cap:
+                    logger.warning(
+                        json.dumps(
+                            {
+                                "event": "limiter_rejected",
+                                "limiter": limiter_name,
+                                "request_id": request_id,
+                                "reason": "per_key_cap_exceeded",
+                                "active": self._active_total,
+                                "cap": self.backend_cap,
+                                "per_key_cap": cap,
+                            }
+                        )
                     )
-                )
-                raise ConcurrencyLimitExceededError(
-                    f"Concurrency limit of {cap} reached for key '{key_id}' on backend '{backend}'"
-                )
-            self._key_counts[key_id] = current + 1
+                    raise ConcurrencyLimitExceededError(
+                        f"Concurrency limit of {cap} reached for key '{key_id}' on backend '{backend}'"
+                    )
+                self._key_counts[key_id] = current + 1
+
+        # 2. Uncapped fast-path (no software semaphore limit)
+        if self._semaphore is None:
+            async with self._lock:
+                self._active_total += 1
+                active_now = self._active_total
+            try:
+                yield LimiterLease(queue_wait_ms=0.0, active_concurrency=active_now)
+            finally:
+                async with self._lock:
+                    self._active_total = max(0, self._active_total - 1)
+                    if self.per_key_cap is not None:
+                        self._key_counts[key_id] = max(0, self._key_counts.get(key_id, 1) - 1)
+            return
+
+        # 3. Capped path: queue gracefully up to queue_timeout
+        async with self._lock:
             self._waiters += 1
             waiters_now = self._waiters
             active_now = self._active_total
 
-        if waiters_now > 1 or active_now >= self.backend_cap:
+        if waiters_now > 1 or active_now >= (self.backend_cap or 0):
             logger.info(
                 json.dumps(
                     {
@@ -116,7 +147,6 @@ class BackendLimiter:
                 )
             )
 
-        # 2. Acquire backend semaphore with queue timeout
         acquired_sem = False
         wait_start = time.monotonic()
         try:
@@ -172,15 +202,20 @@ class BackendLimiter:
                 async with self._lock:
                     self._active_total = max(0, self._active_total - 1)
                 self._semaphore.release()
-            async with self._lock:
-                self._key_counts[key_id] = max(0, self._key_counts.get(key_id, 1) - 1)
+            if self.per_key_cap is not None:
+                async with self._lock:
+                    self._key_counts[key_id] = max(0, self._key_counts.get(key_id, 1) - 1)
 
 
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
+def _resolve_limiter_cap(env_name: str, default_cap: Optional[int]) -> Optional[int]:
+    raw = os.getenv(env_name, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            return val if val > 0 else None
+        except ValueError:
+            pass
+    return default_cap
 
 
 def _env_float(name: str, default: float) -> float:
@@ -190,34 +225,36 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-# Global backend limiters (configurable via env vars; defaults match Safe Mode)
+_initial_cap = resolve_runtime_capacity()["backend_cap"]
+
+# Global backend limiters (auto-configured: uncapped on NVIDIA GPU, conservative on Mac MPS)
 stt_limiter = BackendLimiter(
-    backend_cap=_env_int("STT_BACKEND_CAP", 5),
-    per_key_cap=_env_int("STT_PER_KEY_CAP", 5),
-    queue_timeout=_env_float("STT_QUEUE_TIMEOUT", 5.0),
+    backend_cap=_resolve_limiter_cap("STT_BACKEND_CAP", _initial_cap),
+    per_key_cap=None,
+    queue_timeout=_env_float("STT_QUEUE_TIMEOUT", 30.0),
     name="stt_limiter",
 )
 llm_limiter = BackendLimiter(
-    backend_cap=_env_int("LLM_BACKEND_CAP", 5),
-    per_key_cap=_env_int("LLM_PER_KEY_CAP", 5),
-    queue_timeout=_env_float("LLM_QUEUE_TIMEOUT", 5.0),
+    backend_cap=_resolve_limiter_cap("LLM_BACKEND_CAP", _initial_cap),
+    per_key_cap=None,
+    queue_timeout=_env_float("LLM_QUEUE_TIMEOUT", 30.0),
     name="llm_limiter",
 )
 tts_limiter = BackendLimiter(
-    backend_cap=_env_int("TTS_BACKEND_CAP", 5),
-    per_key_cap=_env_int("TTS_PER_KEY_CAP", 5),
-    queue_timeout=_env_float("TTS_QUEUE_TIMEOUT", 5.0),
+    backend_cap=_resolve_limiter_cap("TTS_BACKEND_CAP", _initial_cap),
+    per_key_cap=None,
+    queue_timeout=_env_float("TTS_QUEUE_TIMEOUT", 30.0),
     name="tts_limiter",
 )
 stream_limiter = BackendLimiter(
-    backend_cap=_env_int("STREAM_BACKEND_CAP", 5),
-    per_key_cap=_env_int("STREAM_PER_KEY_CAP", 5),
-    queue_timeout=_env_float("STREAM_QUEUE_TIMEOUT", 5.0),
+    backend_cap=_resolve_limiter_cap("STREAM_BACKEND_CAP", _initial_cap),
+    per_key_cap=None,
+    queue_timeout=_env_float("STREAM_QUEUE_TIMEOUT", 30.0),
     name="stream_limiter",
 )
 voice_limiter = BackendLimiter(
-    backend_cap=_env_int("VOICE_BACKEND_CAP", 5),
-    per_key_cap=_env_int("VOICE_PER_KEY_CAP", 5),
-    queue_timeout=_env_float("VOICE_QUEUE_TIMEOUT", 5.0),
+    backend_cap=_resolve_limiter_cap("VOICE_BACKEND_CAP", _initial_cap),
+    per_key_cap=None,
+    queue_timeout=_env_float("VOICE_QUEUE_TIMEOUT", 30.0),
     name="voice_limiter",
 )

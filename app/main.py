@@ -92,56 +92,42 @@ async def _prewarm_models():
 async def lifespan(app: FastAPI):
     # Startup
     setup_logging()
+    from app.core.capacity import query_gpu_vram, resolve_runtime_capacity
     from app.core.limits import llm_limiter, stream_limiter, stt_limiter, tts_limiter
+    from app.providers.localtts_client import configure_tts_gate
 
-    logger.info("=== Concurrency Profile: %s ===", settings.CONCURRENCY_PROFILE)
-    logger.info("    TTS gate size: %d", settings.TTS_GATE_SIZE)
-    logger.info(
-        "    Bridge admitted streams: %d",
-        settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS,
-    )
-    logger.info("    Bridge max streams: %d", settings.STREAMING_BRIDGE_MAX_STREAMS)
-    logger.info(
-        "    Backend limiter caps: STT=%d, LLM=%d, TTS=%d, STREAM=%d",
-        stt_limiter.backend_cap,
-        llm_limiter.backend_cap,
-        tts_limiter.backend_cap,
-        stream_limiter.backend_cap,
-    )
+    vram_info = query_gpu_vram(use_cache=False)
+    cap = resolve_runtime_capacity(vram_info)
+    configure_tts_gate(cap["tts_gate_size"])
 
-    try:
-        import subprocess
-
-        vram_res = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=memory.used,memory.free,memory.total,utilization.gpu",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=3,
+    logger.info("========================================")
+    logger.info("  CONCURRENCY: %s (auto-configured)", "Uncapped" if cap["is_gpu"] else "MPS Conservative")
+    logger.info("========================================")
+    if vram_info:
+        logger.info("  Detected VRAM: %s MB (%s)", vram_info["total_mb"], vram_info["gpu_name"])
+        logger.info("  Free VRAM: %s MB (Used: %s MB, Util: %s%%)", vram_info["free_mb"], vram_info["used_mb"], vram_info["utilization_pct"])
+        logger.info("  TTS concurrent slots: %d (VRAM-based ~200MB/slot)", cap["tts_gate_size"])
+        logger.info("  STT bridge streams: %s", "uncapped" if cap["bridge_admitted_streams"] > 1_000_000 else cap["bridge_admitted_streams"])
+        logger.info("  Backend limiter: %s", "uncapped" if cap["backend_cap"] is None else cap["backend_cap"])
+        logger.info("  Hardware limit estimate: ~%d+ concurrent interviews (informational only)", cap["estimated_interviews"])
+        if int(vram_info["free_mb"]) < 2000:
+            logger.warning("LOW VRAM: only %sMB free — concurrent sessions may OOM", vram_info["free_mb"])
+    else:
+        logger.info("  No NVIDIA GPU detected, using MPS conservative defaults")
+        logger.info(
+            "  TTS gate=%d | Bridge streams=%d | Backend cap=%s",
+            cap["tts_gate_size"],
+            cap["bridge_admitted_streams"],
+            cap["backend_cap"],
         )
-        if vram_res.returncode == 0 and vram_res.stdout.strip():
-            first_gpu = vram_res.stdout.strip().splitlines()[0]
-            used, free, total, util = [p.strip() for p in first_gpu.split(",")]
-            logger.info("=== VRAM Status ===")
-            logger.info(
-                "GPU VRAM: %sMB used / %sMB free / %sMB total | Utilization: %s%%",
-                used,
-                free,
-                total,
-                util,
-            )
-            if int(free) < 2000:
-                logger.warning(
-                    "LOW VRAM: only %sMB free — concurrent sessions may OOM",
-                    free,
-                )
-    except FileNotFoundError:
-        logger.debug("nvidia-smi not available, skipping VRAM check")
-    except Exception as vram_exc:
-        logger.debug("VRAM check skipped: %s", vram_exc)
+    logger.info(
+        "  Active limiters: STT=%s, LLM=%s, TTS=%s, STREAM=%s",
+        stt_limiter.backend_cap or "uncapped",
+        llm_limiter.backend_cap or "uncapped",
+        tts_limiter.backend_cap or "uncapped",
+        stream_limiter.backend_cap or "uncapped",
+    )
+    logger.info("========================================")
     env = settings.ENVIRONMENT.lower()
     if env not in ("development", "staging", "production"):
         raise RuntimeError(

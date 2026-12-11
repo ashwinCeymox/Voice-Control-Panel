@@ -102,14 +102,15 @@ class Settings(BaseSettings):
     STREAMING_BRIDGE_SEGMENT_SILENCE_MS: int = 600
     STREAMING_BRIDGE_MAX_STREAMS: int = int(
         os.environ.get("STREAMING_BRIDGE_MAX_STREAMS")
-        or os.environ.get("BRIDGE_MAX_STREAMS", "5")
+        or os.environ.get("BRIDGE_MAX_STREAMS", "0")
     )
     STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS: int = int(
         os.environ.get("STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS")
-        or os.environ.get("BRIDGE_ADMITTED_STREAMS", "1")
+        or os.environ.get("BRIDGE_ADMITTED_STREAMS", "0")
     )
-    CONCURRENCY_PROFILE: str = os.environ.get("CONCURRENCY_PROFILE", "safe")
-    TTS_GATE_SIZE: int = int(os.environ.get("TTS_GATE_SIZE", "1"))
+    CONCURRENCY_PROFILE: str = os.environ.get("CONCURRENCY_PROFILE", "auto")
+    TTS_GATE_SIZE: int = int(os.environ.get("TTS_GATE_SIZE", "0"))
+    BACKEND_CAP: int = int(os.environ.get("BACKEND_CAP", "0"))
     STREAMING_BRIDGE_MAX_DECODES: int = 1
     STREAMING_BRIDGE_MAX_DECODES_PER_MODEL: int = 1
     STREAMING_BRIDGE_PARTIAL_TIMEOUT_S: float = 8.0

@@ -190,6 +190,22 @@ def _discover_cache_aware_models() -> list[dict[str, str]]:
     return found
 
 
+def _effective_max_streams() -> int:
+    if settings.STREAMING_BRIDGE_MAX_STREAMS > 0:
+        return settings.STREAMING_BRIDGE_MAX_STREAMS
+    from app.core.capacity import resolve_runtime_capacity
+
+    return resolve_runtime_capacity()["bridge_max_streams"]
+
+
+def _effective_admitted_streams() -> int:
+    if settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS > 0:
+        return settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS
+    from app.core.capacity import resolve_runtime_capacity
+
+    return resolve_runtime_capacity()["bridge_admitted_streams"]
+
+
 async def startup_event() -> None:
     global scheduler, engine, _engine_startup_status, _engine_startup_error
     logger.info("=== Streaming Bridge Startup ===")
@@ -198,7 +214,7 @@ async def startup_event() -> None:
         raise RuntimeError("STREAMING_BRIDGE_INTERNAL_TOKEN not configured in .env; bridge server refusing to start")
 
     scheduler = BridgeScheduler(
-        max_streams=settings.STREAMING_BRIDGE_MAX_STREAMS,
+        max_streams=_effective_max_streams(),
         pause_enabled=_resolve_pause_enabled(),
         max_buffered_chunks=settings.STREAMING_NATIVE_PAUSE_MAX_CHUNKS,
         catchup_rate=settings.STREAMING_NATIVE_CATCHUP_RATE,
@@ -344,7 +360,8 @@ async def health_check(request: Request):
         "enabled": settings.STREAMING_BRIDGE_ENABLED,
         "port": settings.STREAMING_BRIDGE_PORT,
         "active_streams": len(active_sessions),
-        "max_streams": settings.STREAMING_BRIDGE_MAX_STREAMS,
+        "admitted_streams": _effective_admitted_streams(),
+        "max_streams": _effective_max_streams(),
         "engine": engine_health,
         "metrics": metrics,
     }
@@ -453,7 +470,7 @@ async def websocket_stream(
     local_sched = scheduler
     if local_sched is None:
         local_sched = BridgeScheduler(
-            max_streams=settings.STREAMING_BRIDGE_MAX_STREAMS,
+            max_streams=_effective_max_streams(),
             pause_enabled=_resolve_pause_enabled(),
             max_buffered_chunks=settings.STREAMING_NATIVE_PAUSE_MAX_CHUNKS,
             catchup_rate=settings.STREAMING_NATIVE_CATCHUP_RATE,
@@ -498,13 +515,14 @@ async def websocket_stream(
                 and active_engine.health().get("ready")
                 and os.environ.get("STREAMING_BRIDGE_REQUIRE_CALIBRATION", "false").lower() != "true"
             ):
+                eff_admitted = _effective_admitted_streams()
                 logger.warning(
-                    "No calibration file for '%s'; allowing stream with default admitted_streams=%d (%s)",
+                    "No calibration file for '%s'; allowing stream with default admitted_streams=%s (%s)",
                     model,
-                    settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS,
+                    "uncapped" if eff_admitted > 1_000_000 else eff_admitted,
                     calib_reason,
                 )
-                calib_data = {"admitted_streams": settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS}
+                calib_data = {"admitted_streams": eff_admitted}
             else:
                 await send_event({
                     "type": "error",
@@ -515,7 +533,14 @@ async def websocket_stream(
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
 
-        admitted_limit = min(int(calib_data.get("admitted_streams", 0)), settings.STREAMING_BRIDGE_MAX_STREAMS)
+        from app.core.capacity import resolve_runtime_capacity
+
+        cap_info = resolve_runtime_capacity()
+        eff_max = _effective_max_streams()
+        if cap_info["is_gpu"] and settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS == 0:
+            admitted_limit = eff_max
+        else:
+            admitted_limit = min(int(calib_data.get("admitted_streams", 0)), eff_max)
         current_active = len(active_sessions)
         if not local_sched.can_admit(admitted_limit, current_active):
             logger.warning(
@@ -525,7 +550,7 @@ async def websocket_stream(
                         "reason": "BRIDGE_BUSY",
                         "active": current_active,
                         "limit": admitted_limit,
-                        "max": settings.STREAMING_BRIDGE_MAX_STREAMS,
+                        "max": eff_max,
                         "retry_after_ms": 2000,
                     }
                 )
@@ -546,7 +571,7 @@ async def websocket_stream(
                     "stream_id": stream_id,
                     "active": current_active + 1,
                     "limit": admitted_limit,
-                    "max": settings.STREAMING_BRIDGE_MAX_STREAMS,
+                    "max": eff_max,
                 }
             )
         )

@@ -20,6 +20,75 @@ async def health_live():
     return {"status": "live"}
 
 
+@router.get("/health/capacity")
+async def health_capacity(user: str = Depends(require_api_key)):
+    """Return runtime TTS gate, STT bridge, backend limiter, and VRAM capacity metrics."""
+    from app.core.capacity import query_gpu_vram, resolve_runtime_capacity
+    from app.core.limits import (
+        llm_limiter,
+        stream_limiter,
+        stt_limiter,
+        tts_limiter,
+        voice_limiter,
+    )
+    from app.providers.localtts_client import get_tts_gate_stats
+    from app.services.metrics import metrics_collector
+
+    vram_info = query_gpu_vram()
+    cap = resolve_runtime_capacity(vram_info)
+    tts_stats = get_tts_gate_stats()
+
+    all_limiters = (stt_limiter, llm_limiter, tts_limiter, stream_limiter, voice_limiter)
+    active_requests = sum(lim.stats()["active_requests"] for lim in all_limiters)
+    limiter_cap = stt_limiter.stats()["cap"]
+
+    bridge_active = 0
+    bridge_admitted = cap["bridge_admitted_streams"]
+    bridge_max = cap["bridge_max_streams"]
+    try:
+        async with httpx.AsyncClient(timeout=1.0) as client:
+            br = await client.get(f"{settings.STREAMING_BRIDGE_URL.rstrip('/')}/health")
+            if br.status_code == 200:
+                bjson = br.json()
+                bridge_active = int(bjson.get("active_streams", 0))
+                if bjson.get("admitted_streams") is not None:
+                    bridge_admitted = bjson["admitted_streams"]
+                if bjson.get("max_streams") is not None:
+                    bridge_max = bjson["max_streams"]
+    except Exception:
+        pass
+
+    current_active_interviews = max(
+        bridge_active,
+        metrics_collector._active_streams.get("voice", 0),
+        metrics_collector._active_streams.get("stt", 0),
+    )
+
+    return {
+        "tts_gate": tts_stats,
+        "stt_bridge": {
+            "admitted_streams": None if bridge_admitted > 1_000_000 else bridge_admitted,
+            "active_streams": bridge_active,
+            "max_streams": None if bridge_max > 1_000_000 else bridge_max,
+            "uncapped": bridge_admitted > 1_000_000,
+        },
+        "backend_limiter": {
+            "active_requests": active_requests,
+            "cap": limiter_cap,
+            "uncapped": limiter_cap is None,
+        },
+        "vram": {
+            "total_mb": vram_info["total_mb"] if vram_info else None,
+            "used_mb": vram_info["used_mb"] if vram_info else None,
+            "free_mb": vram_info["free_mb"] if vram_info else None,
+        },
+        "estimated_capacity": {
+            "concurrent_interviews_possible": cap["estimated_interviews"],
+            "current_active": current_active_interviews,
+        },
+    }
+
+
 @router.get("/health/ready")
 async def health_ready(user: str = Depends(require_api_key)):
     localai_ok = False

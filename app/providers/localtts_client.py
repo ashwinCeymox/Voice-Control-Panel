@@ -2,21 +2,91 @@
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import json
 import logging
 from typing import AsyncGenerator, Dict, List, Optional
 import httpx
 import websockets
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
+from app.core.capacity import resolve_runtime_capacity
 from app.core.config import settings
 from app.core.errors import ProviderTimeoutError, ProviderUnavailableError
+from app.core.limits import BackendOverloadedError
 from app.schemas.voice import Voice, VoiceSettings
 
 logger = logging.getLogger("voice_agent.providers.tts")
 
-# Global semaphore to guard concurrent synthesis requests to local-tts engine,
-# configurable via TTS_GATE_SIZE (1 in safe mode, higher in test mode).
-_tts_gate = asyncio.Semaphore(max(1, int(getattr(settings, "TTS_GATE_SIZE", 1))))
+
+class TTSGate:
+    """VRAM-aware async gate for local-tts synthesis with graceful queuing."""
+
+    def __init__(self, total_slots: int = 2, queue_timeout_s: float = 30.0):
+        self.total_slots = max(1, int(total_slots))
+        self.queue_timeout_s = queue_timeout_s
+        self._semaphore = asyncio.Semaphore(self.total_slots)
+        self.in_use: int = 0
+        self.queued: int = 0
+
+    def configure(self, total_slots: int) -> None:
+        self.total_slots = max(1, int(total_slots))
+        self._semaphore = asyncio.Semaphore(self.total_slots)
+
+    def stats(self) -> Dict[str, int]:
+        return {
+            "total_slots": self.total_slots,
+            "in_use": self.in_use,
+            "queued": self.queued,
+        }
+
+    @asynccontextmanager
+    async def acquire(self):
+        self.queued += 1
+        queue_pos = self.queued
+        if self.in_use >= self.total_slots:
+            logger.info(
+                json.dumps(
+                    {
+                        "event": "tts_queued",
+                        "queue_position": queue_pos,
+                        "wait_estimate_ms": queue_pos * 200,
+                        "total_slots": self.total_slots,
+                        "in_use": self.in_use,
+                    }
+                )
+            )
+        acquired = False
+        try:
+            try:
+                await asyncio.wait_for(
+                    self._semaphore.acquire(), timeout=self.queue_timeout_s
+                )
+                acquired = True
+            except asyncio.TimeoutError:
+                raise BackendOverloadedError(
+                    f"TTS queue timed out after {self.queue_timeout_s}s.",
+                    retry_after=5,
+                )
+            finally:
+                self.queued = max(0, self.queued - 1)
+
+            self.in_use += 1
+            yield
+        finally:
+            if acquired:
+                self.in_use = max(0, self.in_use - 1)
+                self._semaphore.release()
+
+
+_tts_gate = TTSGate(total_slots=resolve_runtime_capacity()["tts_gate_size"])
+
+
+def configure_tts_gate(total_slots: int) -> None:
+    _tts_gate.configure(total_slots)
+
+
+def get_tts_gate_stats() -> Dict[str, int]:
+    return _tts_gate.stats()
 
 
 class LocalTTSClient:
@@ -50,7 +120,7 @@ class LocalTTSClient:
             "voice_settings": {"speed": speed},
         }
 
-        async with _tts_gate:
+        async with _tts_gate.acquire():
             try:
                 # 120s read timeout allows initial Hugging Face Kokoro-82M weight download on first synthesis
                 timeout_cfg = httpx.Timeout(connect=15.0, read=120.0, write=15.0, pool=15.0)
@@ -102,7 +172,7 @@ class LocalTTSClient:
         speed: float = 1.0,
     ) -> AsyncGenerator[bytes, None]:
         """Upstream WebSocket speech synthesis streaming raw PCM chunks with HTTP fallback."""
-        async with _tts_gate:
+        async with _tts_gate.acquire():
             target_voice = voice_id or settings.LOCAL_TTS_VOICE_ID
             target_model = model_id or settings.LOCAL_TTS_MODEL
             ws_url = f"{self.ws_base_url}/v1/text-to-speech/{target_voice}/stream-input?model_id={target_model}"
