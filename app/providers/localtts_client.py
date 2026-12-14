@@ -19,17 +19,14 @@ logger = logging.getLogger("voice_agent.providers.tts")
 _tts_gates: Dict[str, asyncio.Semaphore] = {}
 _tts_gates_lock = asyncio.Lock()
 
-TTS_ENGINE_CONCURRENCY: Dict[str, int] = {
-    "kokoro": 2,
-    "default": 1,
-}
+TTS_ENGINE_CONCURRENCY: Dict[str, int] = {}
 
 
 async def get_tts_gate(model_id: str) -> asyncio.Semaphore:
     key = (model_id or settings.LOCAL_TTS_MODEL or "kokoro").strip().lower()
     async with _tts_gates_lock:
         if key not in _tts_gates:
-            cap = TTS_ENGINE_CONCURRENCY.get(key, TTS_ENGINE_CONCURRENCY["default"])
+            cap = TTS_ENGINE_CONCURRENCY.get(key, TTS_ENGINE_CONCURRENCY.get("default", 1000))
             _tts_gates[key] = asyncio.Semaphore(cap)
         return _tts_gates[key]
 

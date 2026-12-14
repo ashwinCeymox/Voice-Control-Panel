@@ -6,7 +6,7 @@ from httpx import ASGITransport, AsyncClient, Response
 
 from app.core.config import settings
 from app.main import app
-from app.providers.localtts_client import LocalTTSClient, get_tts_gate
+from app.providers.localtts_client import LocalTTSClient, _tts_gates, get_tts_gate
 from app.schemas.voice import Voice, VoiceSettings
 from app.services.model_registry import model_registry
 
@@ -15,14 +15,15 @@ AUTH_HEADER = {"xi-api-key": settings.ADMIN_API_KEY}
 
 @pytest.mark.asyncio
 async def test_get_tts_gate_per_engine_concurrency():
+    _tts_gates.clear()
     gate_kokoro = await get_tts_gate("kokoro")
     gate_pocket = await get_tts_gate("pocket")
     gate_kokoro_2 = await get_tts_gate("KOKORO")
 
     assert gate_kokoro is gate_kokoro_2
     assert gate_kokoro is not gate_pocket
-    assert gate_kokoro._value == 2
-    assert gate_pocket._value == 1
+    assert gate_kokoro._value == 1000
+    assert gate_pocket._value == 1000
 
 
 @pytest.mark.asyncio

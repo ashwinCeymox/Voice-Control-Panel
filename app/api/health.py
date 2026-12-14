@@ -36,7 +36,7 @@ async def health_capacity(user: str = Depends(require_api_key)):
 
     vram_info = query_gpu_vram()
     cap = resolve_runtime_capacity(vram_info)
-    tts_stats = {"mode": "per_engine", "engines": dict(TTS_ENGINE_CONCURRENCY)}
+    tts_stats = {"mode": "per_engine", "default_cap": 1000, "engines": dict(TTS_ENGINE_CONCURRENCY)}
 
     llm_stats = llm_limiter.stats()
     all_limiters = (stt_limiter, llm_limiter, tts_limiter, stream_limiter, voice_limiter)

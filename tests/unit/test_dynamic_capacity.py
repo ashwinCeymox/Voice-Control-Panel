@@ -9,7 +9,7 @@ from app.core.capacity import resolve_runtime_capacity
 from app.core.config import settings
 from app.core.limits import BackendLimiter
 from app.main import app
-from app.providers.localtts_client import TTSGate
+from app.providers.localtts_client import get_tts_gate, TTS_ENGINE_CONCURRENCY, _tts_gates
 
 AUTH_HEADER = {"xi-api-key": settings.ADMIN_API_KEY}
 
@@ -62,7 +62,7 @@ def test_resolve_runtime_capacity_gpu_and_mps_uncapped(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_uncapped_limiter_and_tts_gate_uncapped_vs_queued():
+async def test_uncapped_limiter_and_per_engine_tts_gate():
     limiter = BackendLimiter(backend_cap=None, per_key_cap=None, queue_timeout=5.0)
     max_seen = 0
 
@@ -77,25 +77,31 @@ async def test_uncapped_limiter_and_tts_gate_uncapped_vs_queued():
     assert max_seen == 12
     assert limiter.stats()["active_requests"] == 0
 
-    # Uncapped TTSGate
-    uncapped_gate = TTSGate(total_slots=None)
-    assert uncapped_gate.stats() == {"cap": "uncapped", "active": 0, "queued": 0}
-    async with uncapped_gate.acquire():
-        assert uncapped_gate.stats()["active"] == 1
-    assert uncapped_gate.stats()["active"] == 0
+    # Per-engine TTS gate: returns semaphore, allows high concurrency (uncapped by default)
+    _tts_gates.clear()  # reset state
+    gate = await get_tts_gate("kokoro")
+    assert isinstance(gate, asyncio.Semaphore)
 
-    # Overridden TTSGate queues gracefully without rejecting
-    queued_gate = TTSGate(total_slots=1, queue_timeout_s=5.0)
+    # With default cap of 1000, many concurrent acquires should work
     completed = []
 
     async def tts_job(i: int):
-        async with queued_gate.acquire():
+        async with gate:
             await asyncio.sleep(0.01)
             completed.append(i)
 
-    await asyncio.gather(*(tts_job(i) for i in range(3)))
-    assert len(completed) == 3
-    assert queued_gate.stats() == {"cap": 1, "active": 0, "queued": 0}
+    await asyncio.gather(*(tts_job(i) for i in range(10)))
+    assert len(completed) == 10
+
+    # Different engine gets its own gate
+    _tts_gates.clear()
+    gate_a = await get_tts_gate("kokoro")
+    gate_b = await get_tts_gate("pocket")
+    assert gate_a is not gate_b
+
+    # Same engine returns same gate
+    gate_a2 = await get_tts_gate("kokoro")
+    assert gate_a is gate_a2
 
 
 @pytest.mark.asyncio
@@ -111,7 +117,8 @@ async def test_health_capacity_endpoint():
         assert "llm" in body
         assert "parallel_slots" in body["llm"]
         assert "parallel_slots_source" in body["llm"]
-        assert body["tts_gate"]["cap"] in ("uncapped",) or isinstance(body["tts_gate"]["cap"], int)
+        assert body["tts_gate"]["mode"] == "per_engine"
+        assert body["tts_gate"]["default_cap"] == 1000
         assert body["stt_bridge"]["cap"] == "uncapped" or isinstance(body["stt_bridge"]["cap"], int)
         assert body["backend_limiter"]["cap"] == "uncapped" or isinstance(body["backend_limiter"]["cap"], int)
         assert "vram" in body
