@@ -1,7 +1,9 @@
 """LocalAI LLM provider client supporting non-streaming and SSE streaming."""
 
+import asyncio
 import json
 import logging
+import time
 from typing import AsyncGenerator, Dict, List, Optional
 import httpx
 from app.core.config import settings
@@ -15,6 +17,21 @@ from app.schemas.chat import (
 
 logger = logging.getLogger("voice_agent.providers.llm")
 
+_models_cache: Optional[List[str]] = None
+_models_cache_time: float = 0.0
+_MODELS_CACHE_TTL: float = 60.0
+_models_cache_lock: Optional[asyncio.Lock] = None
+_models_cache_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_models_cache_lock() -> asyncio.Lock:
+    global _models_cache_lock, _models_cache_lock_loop
+    loop = asyncio.get_running_loop()
+    if _models_cache_lock is None or _models_cache_lock_loop is not loop:
+        _models_cache_lock = asyncio.Lock()
+        _models_cache_lock_loop = loop
+    return _models_cache_lock
+
 
 class LocalAILLMClient:
     def __init__(self, base_url: Optional[str] = None, timeout: Optional[int] = None):
@@ -23,29 +40,50 @@ class LocalAILLMClient:
 
     async def resolve_model(self, requested_model: Optional[str]) -> str:
         """Resolve friendly model names to the exact model ID registered in LocalAI."""
+        global _models_cache, _models_cache_time
         target = requested_model or settings.LOCALAI_LLM_MODEL
-        try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                headers = {}
-                if settings.LOCALAI_API_KEY:
-                    headers["Authorization"] = f"Bearer {settings.LOCALAI_API_KEY}"
-                resp = await client.get(f"{self.base_url}/v1/models", headers=headers)
-                if resp.status_code == 200:
-                    models = [
-                        m.get("id") for m in resp.json().get("data", []) if m.get("id")
-                    ]
-                    if target in models:
-                        return target
-                    target_lower = target.lower().replace("-", "").replace("_", "")
-                    for m in models:
-                        m_clean = m.lower().replace("-", "").replace("_", "")
-                        if target_lower in m_clean or m_clean in target_lower:
-                            return m
-                    llm_models = [m for m in models if "whisper" not in m.lower()]
-                    if llm_models:
-                        return llm_models[0]
-        except Exception:
-            pass
+        models: Optional[List[str]] = None
+        now = time.monotonic()
+        if _models_cache is not None and (now - _models_cache_time) <= _MODELS_CACHE_TTL:
+            logger.debug("resolve_model: using cached model list (age: %.1fs)", now - _models_cache_time)
+            models = _models_cache
+        else:
+            async with _get_models_cache_lock():
+                now = time.monotonic()
+                if _models_cache is not None and (now - _models_cache_time) <= _MODELS_CACHE_TTL:
+                    logger.debug(
+                        "resolve_model: using cached model list (age: %.1fs)",
+                        now - _models_cache_time,
+                    )
+                    models = _models_cache
+                else:
+                    try:
+                        async with httpx.AsyncClient(timeout=2.0) as client:
+                            headers = {}
+                            if settings.LOCALAI_API_KEY:
+                                headers["Authorization"] = f"Bearer {settings.LOCALAI_API_KEY}"
+                            resp = await client.get(f"{self.base_url}/v1/models", headers=headers)
+                            if resp.status_code == 200:
+                                models = [
+                                    m.get("id") for m in resp.json().get("data", []) if m.get("id")
+                                ]
+                                _models_cache = models
+                                _models_cache_time = time.monotonic()
+                    except Exception:
+                        if _models_cache is not None:
+                            models = _models_cache
+
+        if models:
+            if target in models:
+                return target
+            target_lower = target.lower().replace("-", "").replace("_", "")
+            for m in models:
+                m_clean = m.lower().replace("-", "").replace("_", "")
+                if target_lower in m_clean or m_clean in target_lower:
+                    return m
+            llm_models = [m for m in models if "whisper" not in m.lower()]
+            if llm_models:
+                return llm_models[0]
         return target
 
     async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
