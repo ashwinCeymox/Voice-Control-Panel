@@ -124,8 +124,25 @@ class LocalTTSClient:
         voice_id: Optional[str] = None,
         model_id: Optional[str] = None,
         speed: float = 1.0,
+        _gate_already_held: bool = False,
     ) -> bytes:
         """One-shot HTTP speech synthesis returning raw PCM (24kHz, 16-bit signed mono)."""
+        if _gate_already_held:
+            return await self._do_synthesize_http(
+                text=text, voice_id=voice_id, model_id=model_id, speed=speed
+            )
+        async with _tts_gate.acquire():
+            return await self._do_synthesize_http(
+                text=text, voice_id=voice_id, model_id=model_id, speed=speed
+            )
+
+    async def _do_synthesize_http(
+        self,
+        text: str,
+        voice_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+        speed: float = 1.0,
+    ) -> bytes:
         target_voice = voice_id or settings.LOCAL_TTS_VOICE_ID
         target_model = model_id or settings.LOCAL_TTS_MODEL
         url = f"{self.http_base_url}/v1/text-to-speech/{target_voice}/stream"
@@ -136,49 +153,48 @@ class LocalTTSClient:
             "voice_settings": {"speed": speed},
         }
 
-        async with _tts_gate.acquire():
-            try:
-                # 120s read timeout allows initial Hugging Face Kokoro-82M weight download on first synthesis
-                timeout_cfg = httpx.Timeout(connect=15.0, read=120.0, write=15.0, pool=15.0)
-                async with httpx.AsyncClient(timeout=timeout_cfg) as client:
-                    resp = await client.post(url, json=payload)
-                    if resp.status_code == 200:
-                        return resp.content
-                    elif resp.status_code == 404:
-                        # Fallback for OpenAI-compatible Kokoro server (e.g. Kokoro-FastAPI / kokoro-onnx on Linux)
-                        openai_url = f"{self.http_base_url}/v1/audio/speech"
-                        openai_payload = {
-                            "model": target_model,
-                            "input": text,
-                            "voice": target_voice,
-                            "speed": speed,
-                            "response_format": "pcm",
-                        }
-                        oa_resp = await client.post(openai_url, json=openai_payload)
-                        if oa_resp.status_code == 200:
-                            return oa_resp.content
-                        logger.error(
-                            "local-tts OpenAI fallback error %d: %s",
-                            oa_resp.status_code,
-                            oa_resp.text,
-                        )
-                        raise ProviderUnavailableError("local-tts", details=oa_resp.text)
-                    else:
-                        logger.error(
-                            "local-tts HTTP error %d: %s", resp.status_code, resp.text
-                        )
-                        raise ProviderUnavailableError("local-tts", details=resp.text)
-            except httpx.TimeoutException:
-                raise ProviderTimeoutError("local-tts")
-            except httpx.RequestError as exc:
-                err_msg = str(exc)
-                if "incomplete chunked read" in err_msg or "peer closed connection" in err_msg:
-                    err_msg = (
-                        f"{err_msg}. Kokoro synthesis aborted by engine. "
-                        "On Linux, Kokoro requires 'espeak-ng' ('apt-get install -y espeak-ng') "
-                        "and model weights in ~/.cache/huggingface. Check logs/local-tts.log for the engine traceback."
+        try:
+            # 120s read timeout allows initial Hugging Face Kokoro-82M weight download on first synthesis
+            timeout_cfg = httpx.Timeout(connect=15.0, read=120.0, write=15.0, pool=15.0)
+            async with httpx.AsyncClient(timeout=timeout_cfg) as client:
+                resp = await client.post(url, json=payload)
+                if resp.status_code == 200:
+                    return resp.content
+                elif resp.status_code == 404:
+                    # Fallback for OpenAI-compatible Kokoro server (e.g. Kokoro-FastAPI / kokoro-onnx on Linux)
+                    openai_url = f"{self.http_base_url}/v1/audio/speech"
+                    openai_payload = {
+                        "model": target_model,
+                        "input": text,
+                        "voice": target_voice,
+                        "speed": speed,
+                        "response_format": "pcm",
+                    }
+                    oa_resp = await client.post(openai_url, json=openai_payload)
+                    if oa_resp.status_code == 200:
+                        return oa_resp.content
+                    logger.error(
+                        "local-tts OpenAI fallback error %d: %s",
+                        oa_resp.status_code,
+                        oa_resp.text,
                     )
-                raise ProviderUnavailableError("local-tts", details=err_msg)
+                    raise ProviderUnavailableError("local-tts", details=oa_resp.text)
+                else:
+                    logger.error(
+                        "local-tts HTTP error %d: %s", resp.status_code, resp.text
+                    )
+                    raise ProviderUnavailableError("local-tts", details=resp.text)
+        except httpx.TimeoutException:
+            raise ProviderTimeoutError("local-tts")
+        except httpx.RequestError as exc:
+            err_msg = str(exc)
+            if "incomplete chunked read" in err_msg or "peer closed connection" in err_msg:
+                err_msg = (
+                    f"{err_msg}. Kokoro synthesis aborted by engine. "
+                    "On Linux, Kokoro requires 'espeak-ng' ('apt-get install -y espeak-ng') "
+                    "and model weights in ~/.cache/huggingface. Check logs/local-tts.log for the engine traceback."
+                )
+            raise ProviderUnavailableError("local-tts", details=err_msg)
 
     async def stream_synthesis_ws(
         self,
@@ -263,6 +279,7 @@ class LocalTTSClient:
                                 voice_id=target_voice,
                                 model_id=target_model,
                                 speed=speed,
+                                _gate_already_held=True,
                             )
                             if fallback_pcm:
                                 yield fallback_pcm
@@ -287,6 +304,7 @@ class LocalTTSClient:
                                 voice_id=target_voice,
                                 model_id=target_model,
                                 speed=speed,
+                                _gate_already_held=True,
                             )
                             if fallback_pcm:
                                 yield fallback_pcm
