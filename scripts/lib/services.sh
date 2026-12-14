@@ -115,6 +115,29 @@ start_localai() {
         fi
     fi
 
+    # Auto-configure LocalAI llama.cpp parallel slots from free VRAM (0 = auto)
+    local parallel_slots="${LOCALAI_PARALLEL_SLOTS:-0}"
+    if [ "${parallel_slots}" = "0" ] || [ -z "${parallel_slots}" ]; then
+        local free_mb=""
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            free_mb="$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d '[:space:]')"
+        fi
+        if [ -n "${free_mb}" ] && [ "${free_mb}" -eq "${free_mb}" ] 2>/dev/null; then
+            local avail=$((free_mb - 2048))
+            if [ "${avail}" -lt 0 ]; then avail=0; fi
+            parallel_slots=$((avail / 80))
+            if [ "${parallel_slots}" -lt 4 ]; then parallel_slots=4; fi
+            log_info "LLM parallel slots: ${parallel_slots} (auto-calculated from ${free_mb} MB free VRAM)"
+        else
+            parallel_slots=24
+            log_info "LLM parallel slots: ${parallel_slots} (auto-calculated MPS/CPU fallback)"
+        fi
+    else
+        log_info "LLM parallel slots: ${parallel_slots} (env override)"
+    fi
+    export PARALLEL_REQUESTS=true
+    export LLAMACPP_PARALLEL="${parallel_slots}"
+
     DOCKER_CONFIG="${HOME}/.localai-docker" nohup "${localai_bin}" run \
         --address "127.0.0.1:${LOCALAI_PORT}" \
         --models-path "${models_path}" \
@@ -521,6 +544,7 @@ start_frontend_dev() {
 # Auto-configure concurrency mode (0 = auto from detected hardware; env vars can override)
 select_concurrency_mode() {
     export CONCURRENCY_PROFILE="${CONCURRENCY_PROFILE:-auto}"
+    export LOCALAI_PARALLEL_SLOTS="${LOCALAI_PARALLEL_SLOTS:-0}"
     export TTS_GATE_SIZE="${TTS_GATE_SIZE:-0}"
     export BRIDGE_ADMITTED_STREAMS="${BRIDGE_ADMITTED_STREAMS:-0}"
     export STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS="${STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS:-0}"

@@ -8,6 +8,8 @@ services:
     environment:
       - ADDRESS=0.0.0.0:8080
       - MODELS_PATH=/models
+      - PARALLEL_REQUESTS=true
+      - LLAMACPP_PARALLEL=${LOCALAI_PARALLEL_SLOTS:-16}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/readyz"]
       interval: 10s

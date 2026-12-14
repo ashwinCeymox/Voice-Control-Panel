@@ -109,6 +109,7 @@ class Settings(BaseSettings):
         or os.environ.get("BRIDGE_ADMITTED_STREAMS", "0")
     )
     CONCURRENCY_PROFILE: str = os.environ.get("CONCURRENCY_PROFILE", "auto")
+    LOCALAI_PARALLEL_SLOTS: int = int(os.environ.get("LOCALAI_PARALLEL_SLOTS", "0"))
     TTS_GATE_SIZE: int = int(os.environ.get("TTS_GATE_SIZE", "0"))
     BACKEND_CAP: int = int(os.environ.get("BACKEND_CAP", "0"))
     STREAMING_BRIDGE_MAX_DECODES: int = 1

@@ -19,31 +19,47 @@ logger = logging.getLogger("voice_agent.providers.tts")
 
 
 class TTSGate:
-    """VRAM-aware async gate for local-tts synthesis with graceful queuing."""
+    """Async gate for local-tts synthesis: uncapped by default (None/0), or bounded + queued when overridden."""
 
-    def __init__(self, total_slots: int = 2, queue_timeout_s: float = 30.0):
-        self.total_slots = max(1, int(total_slots))
+    def __init__(self, total_slots: Optional[int] = None, queue_timeout_s: float = 30.0):
+        self.total_slots: Optional[int] = (
+            int(total_slots) if (total_slots is not None and int(total_slots) > 0) else None
+        )
         self.queue_timeout_s = queue_timeout_s
-        self._semaphore = asyncio.Semaphore(self.total_slots)
+        self._semaphore = (
+            asyncio.Semaphore(self.total_slots) if self.total_slots is not None else None
+        )
         self.in_use: int = 0
         self.queued: int = 0
 
-    def configure(self, total_slots: int) -> None:
-        self.total_slots = max(1, int(total_slots))
-        self._semaphore = asyncio.Semaphore(self.total_slots)
+    def configure(self, total_slots: Optional[int]) -> None:
+        self.total_slots = (
+            int(total_slots) if (total_slots is not None and int(total_slots) > 0) else None
+        )
+        self._semaphore = (
+            asyncio.Semaphore(self.total_slots) if self.total_slots is not None else None
+        )
 
-    def stats(self) -> Dict[str, int]:
+    def stats(self) -> Dict[str, object]:
         return {
-            "total_slots": self.total_slots,
-            "in_use": self.in_use,
+            "cap": "uncapped" if self.total_slots is None else self.total_slots,
+            "active": self.in_use,
             "queued": self.queued,
         }
 
     @asynccontextmanager
     async def acquire(self):
+        if self._semaphore is None:
+            self.in_use += 1
+            try:
+                yield
+            finally:
+                self.in_use = max(0, self.in_use - 1)
+            return
+
         self.queued += 1
         queue_pos = self.queued
-        if self.in_use >= self.total_slots:
+        if self.in_use >= (self.total_slots or 0):
             logger.info(
                 json.dumps(
                     {
@@ -81,11 +97,11 @@ class TTSGate:
 _tts_gate = TTSGate(total_slots=resolve_runtime_capacity()["tts_gate_size"])
 
 
-def configure_tts_gate(total_slots: int) -> None:
+def configure_tts_gate(total_slots: Optional[int]) -> None:
     _tts_gate.configure(total_slots)
 
 
-def get_tts_gate_stats() -> Dict[str, int]:
+def get_tts_gate_stats() -> Dict[str, object]:
     return _tts_gate.stats()
 
 

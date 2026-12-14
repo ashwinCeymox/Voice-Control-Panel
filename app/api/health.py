@@ -38,13 +38,13 @@ async def health_capacity(user: str = Depends(require_api_key)):
     cap = resolve_runtime_capacity(vram_info)
     tts_stats = get_tts_gate_stats()
 
+    llm_stats = llm_limiter.stats()
     all_limiters = (stt_limiter, llm_limiter, tts_limiter, stream_limiter, voice_limiter)
     active_requests = sum(lim.stats()["active_requests"] for lim in all_limiters)
     limiter_cap = stt_limiter.stats()["cap"]
 
     bridge_active = 0
     bridge_admitted = cap["bridge_admitted_streams"]
-    bridge_max = cap["bridge_max_streams"]
     try:
         async with httpx.AsyncClient(timeout=1.0) as client:
             br = await client.get(f"{settings.STREAMING_BRIDGE_URL.rstrip('/')}/health")
@@ -53,8 +53,6 @@ async def health_capacity(user: str = Depends(require_api_key)):
                 bridge_active = int(bjson.get("active_streams", 0))
                 if bjson.get("admitted_streams") is not None:
                     bridge_admitted = bjson["admitted_streams"]
-                if bjson.get("max_streams") is not None:
-                    bridge_max = bjson["max_streams"]
     except Exception:
         pass
 
@@ -65,17 +63,20 @@ async def health_capacity(user: str = Depends(require_api_key)):
     )
 
     return {
+        "llm": {
+            "parallel_slots": cap["parallel_slots"],
+            "parallel_slots_source": cap["parallel_slots_source"],
+            "active_inferences": llm_stats["active_requests"],
+            "queued": llm_stats["queued"],
+        },
         "tts_gate": tts_stats,
         "stt_bridge": {
-            "admitted_streams": None if bridge_admitted > 1_000_000 else bridge_admitted,
+            "cap": "uncapped" if bridge_admitted > 1_000_000 else bridge_admitted,
             "active_streams": bridge_active,
-            "max_streams": None if bridge_max > 1_000_000 else bridge_max,
-            "uncapped": bridge_admitted > 1_000_000,
         },
         "backend_limiter": {
+            "cap": "uncapped" if limiter_cap is None else limiter_cap,
             "active_requests": active_requests,
-            "cap": limiter_cap,
-            "uncapped": limiter_cap is None,
         },
         "vram": {
             "total_mb": vram_info["total_mb"] if vram_info else None,

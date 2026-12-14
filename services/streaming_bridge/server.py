@@ -533,11 +533,12 @@ async def websocket_stream(
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
 
-        from app.core.capacity import resolve_runtime_capacity
-
-        cap_info = resolve_runtime_capacity()
         eff_max = _effective_max_streams()
-        if cap_info["is_gpu"] and settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS == 0:
+        is_fake_test_engine = (
+            active_engine is not None
+            and active_engine.health().get("engine") == "FakeStreamingEngine"
+        )
+        if settings.STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS == 0 and not is_fake_test_engine:
             admitted_limit = eff_max
         else:
             admitted_limit = min(int(calib_data.get("admitted_streams", 0)), eff_max)

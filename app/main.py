@@ -101,32 +101,27 @@ async def lifespan(app: FastAPI):
     configure_tts_gate(cap["tts_gate_size"])
 
     logger.info("========================================")
-    logger.info("  CONCURRENCY: %s (auto-configured)", "Uncapped" if cap["is_gpu"] else "MPS Conservative")
+    logger.info("  CONCURRENCY: Uncapped (auto-configured)")
     logger.info("========================================")
     if vram_info:
         logger.info("  Detected VRAM: %s MB (%s)", vram_info["total_mb"], vram_info["gpu_name"])
-        logger.info("  Free VRAM: %s MB (Used: %s MB, Util: %s%%)", vram_info["free_mb"], vram_info["used_mb"], vram_info["utilization_pct"])
-        logger.info("  TTS concurrent slots: %d (VRAM-based ~200MB/slot)", cap["tts_gate_size"])
+        logger.info("  Free VRAM after model load: %s MB (Used: %s MB, Util: %s%%)", vram_info["free_mb"], vram_info["used_mb"], vram_info["utilization_pct"])
+        logger.info("  LLM parallel slots: %d (%s)", cap["parallel_slots"], cap["parallel_slots_source"])
+        logger.info("  TTS concurrent slots: %s", "uncapped" if cap["tts_gate_size"] is None else cap["tts_gate_size"])
         logger.info("  STT bridge streams: %s", "uncapped" if cap["bridge_admitted_streams"] > 1_000_000 else cap["bridge_admitted_streams"])
         logger.info("  Backend limiter: %s", "uncapped" if cap["backend_cap"] is None else cap["backend_cap"])
-        logger.info("  Hardware limit estimate: ~%d+ concurrent interviews (informational only)", cap["estimated_interviews"])
+        logger.info("  Hardware limit estimate: ~%d concurrent LLM inferences (informational only — no software cap enforced)", cap["parallel_slots"])
         if int(vram_info["free_mb"]) < 2000:
             logger.warning("LOW VRAM: only %sMB free — concurrent sessions may OOM", vram_info["free_mb"])
     else:
-        logger.info("  No NVIDIA GPU detected, using MPS conservative defaults")
-        logger.info(
-            "  TTS gate=%d | Bridge streams=%d | Backend cap=%s",
-            cap["tts_gate_size"],
-            cap["bridge_admitted_streams"],
-            cap["backend_cap"],
+        logger.warning(
+            "No NVIDIA GPU detected (MPS/CPU mode). All limits uncapped but "
+            "8GB shared memory may cause OOM under heavy concurrent load."
         )
-    logger.info(
-        "  Active limiters: STT=%s, LLM=%s, TTS=%s, STREAM=%s",
-        stt_limiter.backend_cap or "uncapped",
-        llm_limiter.backend_cap or "uncapped",
-        tts_limiter.backend_cap or "uncapped",
-        stream_limiter.backend_cap or "uncapped",
-    )
+        logger.info("  LLM parallel slots: %d (%s)", cap["parallel_slots"], cap["parallel_slots_source"])
+        logger.info("  TTS concurrent slots: %s", "uncapped" if cap["tts_gate_size"] is None else cap["tts_gate_size"])
+        logger.info("  STT bridge streams: %s", "uncapped" if cap["bridge_admitted_streams"] > 1_000_000 else cap["bridge_admitted_streams"])
+        logger.info("  Backend limiter: %s", "uncapped" if cap["backend_cap"] is None else cap["backend_cap"])
     logger.info("========================================")
     env = settings.ENVIRONMENT.lower()
     if env not in ("development", "staging", "production"):

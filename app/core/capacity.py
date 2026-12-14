@@ -11,6 +11,9 @@ from typing import Any, Dict, Optional
 
 logger = logging.getLogger("voice_agent.capacity")
 
+KV_CACHE_PER_SLOT_MB = 80
+RESERVED_VRAM_MB = 2048
+
 _VRAM_CACHE: Optional[Dict[str, Any]] = None
 _VRAM_CACHE_TS: float = 0.0
 _VRAM_CACHE_TTL_S: float = 5.0
@@ -65,67 +68,60 @@ def _env_int(name: str, default: int = 0) -> int:
 def resolve_runtime_capacity(
     vram_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Resolve concurrency capacity from env overrides (0 = auto) and detected hardware.
+    """Resolve concurrency capacity from env overrides (0 = uncapped/auto) and detected hardware.
 
-    - NVIDIA GPU (nvidia-smi present):
-      - TTS gate: max(1, free_mb // 200) (~200MB per concurrent Kokoro synthesis)
-      - STT bridge streams: uncapped (sys.maxsize)
-      - Backend limiter: uncapped (None)
-    - Mac MPS / CPU (nvidia-smi absent):
-      - TTS gate: 2
-      - STT bridge streams: 5
-      - Backend cap: 10
+    All software caps default to uncapped (None / sys.maxsize) on both NVIDIA GPU and Mac MPS/CPU.
+    LOCALAI_PARALLEL_SLOTS=0 auto-calculates llama.cpp --parallel slots from free VRAM.
     """
     if vram_info is None:
         vram_info = query_gpu_vram()
 
     is_gpu = vram_info is not None
 
-    tts_override = _env_int("TTS_GATE_SIZE", 0)
-    if tts_override > 0:
-        tts_gate_size = tts_override
+    # 1. LLM parallel slots (startup flag for LocalAI llama.cpp)
+    parallel_override = _env_int("LOCALAI_PARALLEL_SLOTS", 0)
+    if parallel_override > 0:
+        parallel_slots = parallel_override
+        parallel_slots_source = f"env override ({parallel_override})"
     elif is_gpu:
-        tts_gate_size = max(1, int(vram_info["free_mb"]) // 200)
+        free_mb = int(vram_info["free_mb"])
+        available_for_slots = max(0, free_mb - RESERVED_VRAM_MB)
+        parallel_slots = max(4, available_for_slots // KV_CACHE_PER_SLOT_MB)
+        parallel_slots_source = f"auto ({free_mb} MB free / {KV_CACHE_PER_SLOT_MB} MB per slot)"
     else:
-        tts_gate_size = 2
+        # Mac MPS / CPU fallback (~4GB available for KV cache estimate -> 24 slots)
+        parallel_slots = max(4, (4096 - RESERVED_VRAM_MB) // KV_CACHE_PER_SLOT_MB)
+        parallel_slots_source = f"auto (MPS/CPU fallback: {parallel_slots} slots)"
 
+    # 2. TTS gate (0 = uncapped)
+    tts_override = _env_int("TTS_GATE_SIZE", 0)
+    tts_gate_size: Optional[int] = tts_override if tts_override > 0 else None
+
+    # 3. STT bridge streams (0 = uncapped -> sys.maxsize)
     bridge_override = _env_int("STREAMING_BRIDGE_DEFAULT_ADMITTED_STREAMS", 0) or _env_int(
         "BRIDGE_ADMITTED_STREAMS", 0
     )
-    if bridge_override > 0:
-        bridge_admitted_streams = bridge_override
-    elif is_gpu:
-        bridge_admitted_streams = sys.maxsize
-    else:
-        bridge_admitted_streams = 5
+    bridge_admitted_streams = bridge_override if bridge_override > 0 else sys.maxsize
 
     bridge_max_override = _env_int("STREAMING_BRIDGE_MAX_STREAMS", 0) or _env_int(
         "BRIDGE_MAX_STREAMS", 0
     )
-    if bridge_max_override > 0:
-        bridge_max_streams = bridge_max_override
-    elif is_gpu:
-        bridge_max_streams = sys.maxsize
-    else:
-        bridge_max_streams = 5
+    bridge_max_streams = bridge_max_override if bridge_max_override > 0 else sys.maxsize
 
+    # 4. Backend limiter (0 = uncapped -> None)
     backend_override = _env_int("BACKEND_CAP", 0)
-    if backend_override > 0:
-        backend_cap: Optional[int] = backend_override
-    elif is_gpu:
-        backend_cap = None  # uncapped
-    else:
-        backend_cap = 10
+    backend_cap: Optional[int] = backend_override if backend_override > 0 else None
 
     if is_gpu:
-        # Informational rough estimate (~1.7GB shared + ~200MB per concurrent TTS, CPU/LLM bound)
-        estimated_interviews = max(2, min(tts_gate_size, max(10, int(vram_info["free_mb"]) // 500)))
+        estimated_interviews = max(4, int(vram_info["free_mb"]) // 200)
     else:
-        estimated_interviews = 2
+        estimated_interviews = 4
 
     return {
         "is_gpu": is_gpu,
         "vram": vram_info,
+        "parallel_slots": parallel_slots,
+        "parallel_slots_source": parallel_slots_source,
         "tts_gate_size": tts_gate_size,
         "bridge_admitted_streams": bridge_admitted_streams,
         "bridge_max_streams": bridge_max_streams,
