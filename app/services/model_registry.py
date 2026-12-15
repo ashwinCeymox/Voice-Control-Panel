@@ -81,7 +81,10 @@ class ModelRegistryService:
                 if registry_path.is_file():
                     reg = json.loads(registry_path.read_text(encoding="utf-8"))
                     model_name = norm_id.split(":", 1)[1]
-                    entry = reg.get(model_name)
+                    # Case-insensitive lookup (registry keys preserve original case)
+                    entry = reg.get(model_name) or next(
+                        (v for k, v in reg.items() if k.lower() == model_name.lower()), None
+                    )
                     if entry and entry.get("status") == "running" and entry.get("port"):
                         health_url = f"http://127.0.0.1:{entry['port']}/health"
                         async with httpx.AsyncClient(timeout=2.0) as client:

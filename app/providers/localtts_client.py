@@ -148,7 +148,10 @@ class LocalTTSClient:
             raise ProviderUnavailableError("load-tts", details=f"registry.json not found")
 
         reg = _json.loads(registry_path.read_text(encoding="utf-8"))
-        entry = reg.get(model_name)
+        # Case-insensitive lookup (registry keys preserve original case)
+        entry = reg.get(model_name) or next(
+            (v for k, v in reg.items() if k.lower() == model_name.lower()), None
+        )
         if not entry or entry.get("status") != "running" or not entry.get("port"):
             raise ProviderUnavailableError(
                 "load-tts", details=f"Model '{model_name}' is not running"
