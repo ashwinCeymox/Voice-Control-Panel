@@ -11,3 +11,4 @@ websockets>=13.0
 pytest>=8.3.0
 pytest-asyncio==1.4.1.post1
 sherpa-onnx>=1.10.35
+huggingface_hub>=0.20.0

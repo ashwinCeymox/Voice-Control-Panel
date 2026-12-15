@@ -1,0 +1,172 @@
+"""HuggingFace repository inspection and ONNX TTS model download helpers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+SIGNATURES: Dict[str, List[str]] = {
+    "omnivoice": ["omnivoice_backbone", "omnivoice_decoder"],
+    "kokoro": ["kokoro", "tokens.txt"],
+    "piper": ["MODEL_CARD"],  # + any .onnx file
+    "vits": ["vits", "tokens.txt"],
+    "matcha": ["matcha", "vocoder"],
+    "cosyvoice": ["cosyvoice"],
+}
+
+_ALLOWED_FILENAMES = {
+    "tokens.txt",
+    "lexicon.txt",
+    "config.json",
+    "model_card",
+    "voices.bin",
+}
+_ALLOWED_SUFFIXES = (".onnx", ".onnx_data")
+
+
+def parse_repo_id(hf_url: str) -> str:
+    """Extract 'owner/repo' from a HuggingFace URL or shorthand repo ID."""
+    raw = hf_url.strip()
+    if raw.startswith("http://") or raw.startswith("https://"):
+        parsed = urlparse(raw)
+        parts = [p for p in parsed.path.strip("/").split("/") if p]
+        if len(parts) < 2:
+            raise ValueError(f"Invalid HuggingFace URL: {hf_url}")
+        return f"{parts[0]}/{parts[1]}"
+    parts = [p for p in raw.strip("/").split("/") if p]
+    if len(parts) != 2:
+        raise ValueError(f"Invalid HuggingFace repo ID: {hf_url}")
+    return f"{parts[0]}/{parts[1]}"
+
+
+def detect_type(repo_files: List[str]) -> Optional[str]:
+    """Match repository filenames against SIGNATURES. Return best match or None."""
+    lower_files = [f.lower() for f in repo_files]
+    has_onnx = any(f.endswith(".onnx") for f in lower_files)
+    if not has_onnx:
+        return None
+
+    for family, patterns in SIGNATURES.items():
+        if family == "piper":
+            if any(Path(f).name == "model_card" for f in lower_files) and has_onnx:
+                return "piper"
+            continue
+        if all(any(pat.lower() in f for f in lower_files) for pat in patterns):
+            return family
+    return None
+
+
+def _extract_languages(info: Any, api: HfApi, repo_id: str, files: List[str]) -> List[str]:
+    card_data = getattr(info, "card_data", None)
+    if card_data is not None:
+        lang = getattr(card_data, "language", None)
+        if isinstance(lang, list) and lang:
+            return [str(x) for x in lang]
+        if isinstance(lang, str) and lang.strip():
+            return [lang.strip()]
+
+    readme_name = next((f for f in files if f.lower() == "readme.md"), None)
+    if readme_name:
+        try:
+            local_readme = hf_hub_download(repo_id=repo_id, filename=readme_name)
+            text = Path(local_readme).read_text(encoding="utf-8", errors="ignore")
+            fm_match = re.match(r"^---\s*\n(.*?)\n---", text, re.DOTALL)
+            if fm_match:
+                fm = fm_match.group(1)
+                lang_match = re.search(r"^language:\s*(.+)$", fm, re.MULTILINE)
+                if lang_match:
+                    val = lang_match.group(1).strip().strip("[]")
+                    langs = [v.strip().strip("'\"") for v in val.split(",") if v.strip()]
+                    if langs:
+                        return langs
+                block_match = re.search(r"^language:\s*\n((?:\s*-\s*.+\n?)+)", fm, re.MULTILINE)
+                if block_match:
+                    langs = [
+                        line.strip().lstrip("-").strip().strip("'\"")
+                        for line in block_match.group(1).splitlines()
+                        if line.strip().startswith("-")
+                    ]
+                    if langs:
+                        return langs
+        except Exception:
+            pass
+    return []
+
+
+def inspect_repo(hf_url: str) -> Dict[str, Any]:
+    """Inspect a HuggingFace repo for ONNX TTS compatibility, size, type, and metadata."""
+    repo_id = parse_repo_id(hf_url)
+    api = HfApi()
+    files = list(api.list_repo_files(repo_id))
+    info = api.repo_info(repo_id, files_metadata=True)
+
+    onnx_files = [f for f in files if f.lower().endswith(".onnx")]
+    total_bytes = sum(getattr(s, "size", None) or 0 for s in (getattr(info, "siblings", None) or []))
+    total_size_mb = round(total_bytes / (1024 * 1024), 1)
+
+    card_data = getattr(info, "card_data", None)
+    license_val = (
+        getattr(card_data, "license", None) if card_data is not None else None
+    ) or getattr(info, "license", None) or "unknown"
+    if isinstance(license_val, list):
+        license_val = ", ".join(str(x) for x in license_val)
+
+    return {
+        "repo_id": repo_id,
+        "model_type": detect_type(files),
+        "files": files,
+        "onnx_files": onnx_files,
+        "total_size_mb": total_size_mb,
+        "languages": _extract_languages(info, api, repo_id, files),
+        "license": str(license_val),
+        "is_onnx": len(onnx_files) > 0,
+    }
+
+
+def _should_download(filename: str, onnx_only: bool) -> bool:
+    if not onnx_only:
+        return True
+    lower = filename.lower()
+    base = Path(lower).name
+    if lower.endswith(_ALLOWED_SUFFIXES):
+        return True
+    if base in _ALLOWED_FILENAMES:
+        return True
+    if lower.startswith("espeak-ng-data/") or "/espeak-ng-data/" in lower:
+        return True
+    return False
+
+
+def download_model(repo_id: str, target_dir: Path, onnx_only: bool = True) -> Path:
+    """Download ONNX TTS model files from HuggingFace into target_dir."""
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if onnx_only:
+        allow_patterns = [
+            "*.onnx",
+            "*.onnx_data",
+            "tokens.txt",
+            "lexicon.txt",
+            "config.json",
+            "MODEL_CARD",
+            "voices.bin",
+            "espeak-ng-data/**",
+            "**/tokens.txt",
+            "**/lexicon.txt",
+            "**/config.json",
+            "**/MODEL_CARD",
+            "**/voices.bin",
+            "**/espeak-ng-data/**",
+        ]
+        snapshot_download(
+            repo_id=repo_id,
+            local_dir=str(target_dir),
+            allow_patterns=allow_patterns,
+        )
+    else:
+        snapshot_download(repo_id=repo_id, local_dir=str(target_dir))
+    return target_dir
