@@ -179,6 +179,43 @@ class LocalTTSClient:
         except httpx.RequestError as exc:
             raise ProviderUnavailableError("load-tts", details=str(exc))
 
+    async def _list_voices_loadtts(self, model_id: str) -> List[Voice]:
+        """Fetch voices from a load-tts model running on its own port."""
+        import json as _json
+        from pathlib import Path as _Path
+
+        model_name = model_id.split(":", 1)[1] if ":" in model_id else model_id
+        registry_path = _Path("models/tts/registry.json")
+        if not registry_path.is_file():
+            return [Voice(voice_id="default", name="Default", category="premade")]
+
+        reg = _json.loads(registry_path.read_text(encoding="utf-8"))
+        entry = reg.get(model_name) or next(
+            (v for k, v in reg.items() if k.lower() == model_name.lower()), None
+        )
+        if not entry or entry.get("status") != "running" or not entry.get("port"):
+            return [Voice(voice_id="default", name="Default", category="premade")]
+
+        port = entry["port"]
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.get(f"http://127.0.0.1:{port}/v1/voices")
+                if resp.status_code == 200:
+                    data = resp.json()
+                    voices_data = data if isinstance(data, list) else data.get("voices", [])
+                    return [
+                        Voice(
+                            voice_id=v.get("id", v.get("voice_id", "default")),
+                            name=v.get("name", "Default"),
+                            category="premade",
+                            settings=VoiceSettings(speed=1.0),
+                        )
+                        for v in voices_data
+                    ] or [Voice(voice_id="default", name="Default", category="premade")]
+        except Exception:
+            pass
+        return [Voice(voice_id="default", name="Default", category="premade")]
+
     async def stream_synthesis_ws(
         self,
         text_generator: AsyncGenerator[str, None],
@@ -302,6 +339,10 @@ class LocalTTSClient:
     async def list_voices(self, model_id: Optional[str] = None) -> List[Voice]:
         """Fetch available voices for any local-tts engine with retry and cache."""
         target_model = model_id or settings.LOCAL_TTS_MODEL or "kokoro"
+
+        # Route load-tts models to their own port
+        if target_model and target_model.lower().startswith("loadtts:"):
+            return await self._list_voices_loadtts(target_model)
 
         url = f"{self.http_base_url}/v1/voices?model_id={target_model}"
         for attempt in range(2):
