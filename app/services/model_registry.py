@@ -74,6 +74,27 @@ class ModelRegistryService:
             else engine_id.lower()
         )
 
+        # Check load-tts models first (prefixed with loadtts:)
+        if norm_id.startswith("loadtts:"):
+            try:
+                registry_path = Path("models/tts/registry.json")
+                if registry_path.is_file():
+                    reg = json.loads(registry_path.read_text(encoding="utf-8"))
+                    model_name = norm_id.split(":", 1)[1]
+                    entry = reg.get(model_name)
+                    if entry and entry.get("status") == "running" and entry.get("port"):
+                        health_url = f"http://127.0.0.1:{entry['port']}/health"
+                        async with httpx.AsyncClient(timeout=2.0) as client:
+                            resp = await client.get(health_url)
+                            if resp.status_code == 200:
+                                self._tts_availability_cache[engine_id.lower()] = (True, None, now)
+                                return True, None
+                reason = f"load-tts model '{norm_id}' is not running"
+                self._tts_availability_cache[engine_id.lower()] = (False, reason, now)
+                return False, reason
+            except Exception:
+                return True, None  # Assume available on probe failure
+
         url = f"{settings.LOCAL_TTS_HTTP_BASE_URL.rstrip('/')}/v1/models"
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
@@ -502,6 +523,47 @@ class ModelRegistryService:
                         )
         except Exception as e:
             logger.warning("Error scanning local-tts models: %s", e)
+
+        # Also discover running load-tts models from registry.json
+        try:
+            registry_path = Path("models/tts/registry.json")
+            if registry_path.is_file():
+                reg_data = json.loads(registry_path.read_text(encoding="utf-8"))
+                if isinstance(reg_data, dict):
+                    for name, entry in reg_data.items():
+                        if entry.get("status") != "running" or not entry.get("port"):
+                            continue
+                        # Verify the process is actually alive
+                        pid = entry.get("pid")
+                        if pid:
+                            try:
+                                import os as _os
+                                _os.kill(int(pid), 0)
+                            except OSError:
+                                continue
+                        mid = f"loadtts:{name}"
+                        models.append({
+                            "id": mid,
+                            "display_name": f"{name} (load-tts)",
+                            "family": entry.get("model_type", "unknown"),
+                            "task": "tts",
+                            "kind": None,
+                            "engine": "load-tts",
+                            "runtime": "sherpa-onnx",
+                            "params": "unknown",
+                            "languages": entry.get("languages", ["en"]),
+                            "size_mb": entry.get("size_mb", 0),
+                            "license": entry.get("license", "unknown"),
+                            "installed": True,
+                            "available": True,
+                            "unavailable_reason": None,
+                            "loaded": True,
+                            "classification_source": "load-tts",
+                            "classification_confidence": "high",
+                            "_loadtts_port": entry["port"],
+                        })
+        except Exception as e:
+            logger.warning("Error scanning load-tts registry: %s", e)
 
         return models
 

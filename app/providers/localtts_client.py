@@ -73,6 +73,13 @@ class LocalTTSClient:
     ) -> bytes:
         target_voice = voice_id or settings.LOCAL_TTS_VOICE_ID
         target_model = model_id or settings.LOCAL_TTS_MODEL
+
+        # Route load-tts models to their own port (OpenAI-compatible API)
+        if target_model and target_model.lower().startswith("loadtts:"):
+            return await self._synthesize_loadtts(
+                text=text, model_id=target_model, voice_id=target_voice, speed=speed
+            )
+
         url = f"{self.http_base_url}/v1/text-to-speech/{target_voice}/stream"
 
         payload = {
@@ -123,6 +130,51 @@ class LocalTTSClient:
                     "and model weights in ~/.cache/huggingface. Check logs/local-tts.log for the engine traceback."
                 )
             raise ProviderUnavailableError("local-tts", details=err_msg)
+
+    async def _synthesize_loadtts(
+        self,
+        text: str,
+        model_id: str,
+        voice_id: str = "default",
+        speed: float = 1.0,
+    ) -> bytes:
+        """Synthesize via a load-tts model running on its own port."""
+        import json as _json
+        from pathlib import Path as _Path
+
+        model_name = model_id.split(":", 1)[1] if ":" in model_id else model_id
+        registry_path = _Path("models/tts/registry.json")
+        if not registry_path.is_file():
+            raise ProviderUnavailableError("load-tts", details=f"registry.json not found")
+
+        reg = _json.loads(registry_path.read_text(encoding="utf-8"))
+        entry = reg.get(model_name)
+        if not entry or entry.get("status") != "running" or not entry.get("port"):
+            raise ProviderUnavailableError(
+                "load-tts", details=f"Model '{model_name}' is not running"
+            )
+
+        port = entry["port"]
+        url = f"http://127.0.0.1:{port}/v1/audio/speech"
+        payload = {
+            "input": text,
+            "voice": voice_id or "default",
+            "speed": speed,
+            "response_format": "pcm",
+        }
+
+        try:
+            timeout_cfg = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
+            async with httpx.AsyncClient(timeout=timeout_cfg) as client:
+                resp = await client.post(url, json=payload)
+                if resp.status_code == 200:
+                    return resp.content
+                logger.error("load-tts HTTP error %d: %s", resp.status_code, resp.text)
+                raise ProviderUnavailableError("load-tts", details=resp.text)
+        except httpx.TimeoutException:
+            raise ProviderTimeoutError("load-tts")
+        except httpx.RequestError as exc:
+            raise ProviderUnavailableError("load-tts", details=str(exc))
 
     async def stream_synthesis_ws(
         self,
