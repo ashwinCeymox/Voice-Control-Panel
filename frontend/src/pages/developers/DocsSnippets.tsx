@@ -116,7 +116,7 @@ export const DocsSnippets: React.FC = () => {
 
   // Load endpoint-specific models from the unified model registry
   useEffect(() => {
-    if (endpoint === 'models_registry' || endpoint === 'voices_kokoro' || endpoint === 'health_system') {
+    if (endpoint === 'models_registry' || endpoint === 'health_system') {
       return;
     }
     let query = '';
@@ -126,7 +126,7 @@ export const DocsSnippets: React.FC = () => {
       query = '?task=stt&kind=batch&available=true';
     } else if (endpoint === 'stt_stream') {
       query = '?task=stt&kind=streaming&available=true';
-    } else if (endpoint === 'tts_stream') {
+    } else if (endpoint === 'tts_stream' || endpoint === 'voices_kokoro') {
       query = '?task=tts&available=true';
     }
 
@@ -151,11 +151,10 @@ export const DocsSnippets: React.FC = () => {
       .catch(() => {});
   }, [endpoint]);
 
-  // Load voices for chosen TTS engine or Voices (Kokoro) tab
+  // Load voices for chosen TTS engine or Voices tab
   useEffect(() => {
     if (endpoint !== 'tts_stream' && endpoint !== 'voices_kokoro') return;
-    const engineQuery =
-      endpoint === 'tts_stream' && selectedModel ? `?engine=${encodeURIComponent(selectedModel)}` : '';
+    const engineQuery = selectedModel ? `?model_id=${encodeURIComponent(selectedModel)}` : '';
     fetch(`/v1/voices${engineQuery}`, { headers: getAdminHeaders() })
       .then((r) => r.json())
       .then((data) => {
@@ -531,11 +530,13 @@ console.log(await res.json());`;
 
     if (endpoint === 'voices_kokoro') {
       const vid = previewVoiceId.trim() || 'af_heart';
+      const engine = selectedModel || 'kokoro';
+      const engineQs = `?model_id=${encodeURIComponent(engine)}`;
       if (voicesSubEndpoint === '/v1/voices/{id}/preview') {
         if (lang === 'python') {
           return `import httpx
 
-url = "${bUrl}/v1/voices/${vid}/preview"
+url = "${bUrl}/v1/voices/${vid}/preview${engineQs}"
 headers = {"Authorization": f"Bearer ${key}"}
 
 r = httpx.post(url, headers=headers, timeout=30)
@@ -546,11 +547,11 @@ print(f"Saved {len(r.content)} bytes of 24kHz s16le PCM")`;
         }
         if (lang === 'curl') {
           return `curl -s -X POST -H "Authorization: Bearer ${key}" \\
-  "${bUrl}/v1/voices/${vid}/preview" --output preview.pcm
+  "${bUrl}/v1/voices/${vid}/preview${engineQs}" --output preview.pcm
 # Play: ffplay -f s16le -ar 24000 -ac 1 preview.pcm`;
         }
         if (lang === 'javascript') {
-          return `const res = await fetch("${bUrl}/v1/voices/${vid}/preview", {
+          return `const res = await fetch("${bUrl}/v1/voices/${vid}/preview${engineQs}", {
   method: "POST",
   headers: { "Authorization": "Bearer ${key}" },
 });
@@ -559,10 +560,11 @@ console.log(\`Received \${pcm.byteLength} bytes of 24kHz s16le PCM\`);`;
         }
       }
 
+      const subPath = voicesSubEndpoint === '/v1/voices' ? `/v1/voices${engineQs}` : voicesSubEndpoint;
       if (lang === 'python') {
         return `import httpx
 
-url = "${bUrl}${voicesSubEndpoint}"
+url = "${bUrl}${subPath}"
 headers = {"Authorization": f"Bearer ${key}"}
 
 r = httpx.get(url, headers=headers, timeout=15)
@@ -571,10 +573,10 @@ print(r.json())`;
       }
       if (lang === 'curl') {
         return `curl -s -H "Authorization: Bearer ${key}" \\
-  "${bUrl}${voicesSubEndpoint}" | python3 -m json.tool`;
+  "${bUrl}${subPath}" | python3 -m json.tool`;
       }
       if (lang === 'javascript') {
-        return `const res = await fetch("${bUrl}${voicesSubEndpoint}", {
+        return `const res = await fetch("${bUrl}${subPath}", {
   headers: { "Authorization": "Bearer ${key}" },
 });
 console.log(await res.json());`;
@@ -685,9 +687,10 @@ console.log(await res.json());`;
         const data = await res.json().catch(() => ({}));
         setTestOutput(JSON.stringify(data, null, 2));
       } else if (endpoint === 'voices_kokoro') {
+        const engineQs = `?model_id=${encodeURIComponent(selectedModel || 'kokoro')}`;
         if (voicesSubEndpoint === '/v1/voices/{id}/preview') {
           const vid = encodeURIComponent(previewVoiceId.trim() || 'af_heart');
-          const res = await fetch(`/v1/voices/${vid}/preview`, {
+          const res = await fetch(`/v1/voices/${vid}/preview${engineQs}`, {
             method: 'POST',
             headers: getAdminHeaders(),
           });
@@ -703,7 +706,8 @@ console.log(await res.json());`;
           void playPcm24k(buf);
           setTestOutput(`Playing preview for "${previewVoiceId || 'af_heart'}" (${buf.byteLength} bytes, 24 kHz s16le mono PCM).`);
         } else {
-          const res = await fetch(voicesSubEndpoint, { headers: getAdminHeaders() });
+          const targetPath = voicesSubEndpoint === '/v1/voices' ? `/v1/voices${engineQs}` : voicesSubEndpoint;
+          const res = await fetch(targetPath, { headers: getAdminHeaders() });
           setTestMeta({ status: res.status, elapsedMs: Math.round(performance.now() - startedAt) });
           const data = await res.json().catch(() => ({}));
           setTestOutput(JSON.stringify(data, null, 2));
@@ -749,7 +753,7 @@ console.log(await res.json());`;
           [
             ['llm_chat', 'LLM Chat (Streaming)'],
             ['tts_stream', 'TTS Audio Stream'],
-            ['voices_kokoro', 'Voices (Kokoro)'],
+            ['voices_kokoro', 'Voices'],
             ['stt_batch', 'STT Batch'],
             ['stt_stream', 'STT Stream (WS)'],
             ['voice_stream', 'Voice Pipeline (WS)'],
@@ -772,8 +776,8 @@ console.log(await res.json());`;
       {/* Controls Bar: Model, Voice, Language & Key Customization */}
       <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
         <div className="flex flex-wrap items-center gap-4">
-          {/* Model picker (for LLM / TTS Stream / STT / Voice Pipeline) */}
-          {endpoint !== 'models_registry' && endpoint !== 'voices_kokoro' && endpoint !== 'health_system' && (
+          {/* Model picker (for LLM / TTS Stream / Voices / STT / Voice Pipeline) */}
+          {endpoint !== 'models_registry' && endpoint !== 'health_system' && (
             <div className="flex items-center gap-2">
               <Cpu className="w-3.5 h-3.5 text-indigo-400" />
               <span className="text-slate-400 font-medium">Model:</span>
@@ -995,7 +999,7 @@ console.log(await res.json());`;
           <div className="flex items-center gap-2 text-slate-400 font-mono text-[11px]">
             <Code2 className="w-3.5 h-3.5 text-indigo-400" />
             <span>
-              {endpoint} · {lang}
+              {endpoint === 'voices_kokoro' ? `voices_${selectedModel || 'kokoro'}` : endpoint} · {lang}
             </span>
           </div>
 

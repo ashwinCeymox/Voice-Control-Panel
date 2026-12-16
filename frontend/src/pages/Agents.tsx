@@ -130,7 +130,11 @@ export const AgentsPage: React.FC = () => {
         clone.llm.model = currentInstalled.llm[0].id;
       }
     }
-    if (currentInstalled.tts.length > 0 && clone.tts?.engine) {
+    if (!clone.tts) {
+      clone.tts = { engine: currentInstalled.tts[0]?.id || 'kokoro', voice_id: 'af_heart', speed: 1.0 };
+    } else if (!clone.tts.engine) {
+      clone.tts.engine = currentInstalled.tts[0]?.id || 'kokoro';
+    } else if (currentInstalled.tts.length > 0) {
       const isTtsInstalled = currentInstalled.tts.some((m) => m.id === clone.tts.engine);
       if (!isTtsInstalled) {
         clone.tts.engine = currentInstalled.tts[0].id;
@@ -193,7 +197,18 @@ export const AgentsPage: React.FC = () => {
                 };
               })
             : [];
-          const ttss = Array.isArray(modData.tts) ? modData.tts.map((m: any) => ({ id: m.id, name: m.name || m.id, kind: m.kind, provider: m.provider })) : [];
+          let ttss = Array.isArray(modData.tts) ? modData.tts.map((m: any) => ({ id: m.id, name: m.name || m.id, kind: m.kind, provider: m.provider })) : [];
+          if (ttss.length === 0) {
+            try {
+              const ttsModRes = await fetchWithAuth('/v1/tts/models');
+              if (ttsModRes.ok) {
+                const ttsModData = await ttsModRes.json();
+                if (Array.isArray(ttsModData.models)) {
+                  ttss = ttsModData.models.map((m: any) => ({ id: m.id, name: m.name || m.id }));
+                }
+              }
+            } catch {}
+          }
           const installedObj = { llm: llms, stt: stts, tts: ttss };
           setInstalledModels(installedObj);
           if (initialSelected) {
@@ -206,20 +221,46 @@ export const AgentsPage: React.FC = () => {
         if (initialSelected) setSelectedAgent(initialSelected);
       }
 
-      // Fetch voices
-      try {
-        const vRes = await fetchWithAuth('/v1/voices');
-        if (vRes.ok) {
-          const vData = await vRes.json();
-          setVoices(vData.voices || []);
-        }
-      } catch {}
+      // Fetch voices for the initial agent's TTS engine (default kokoro)
+      const initialEngine = (initialSelected?.tts?.engine || 'kokoro').trim() || 'kokoro';
+      await fetchVoicesForEngine(initialEngine);
     } catch (err: any) {
       setErrorMsg(`Failed to connect to gateway: ${err.message}`);
     } finally {
       setLoading(false);
     }
   };
+
+  const fetchVoicesForEngine = async (engineId: string) => {
+    const engine = (engineId || 'kokoro').trim() || 'kokoro';
+    try {
+      const vRes = await fetchWithAuth(`/v1/voices?model_id=${encodeURIComponent(engine)}`);
+      if (vRes.ok) {
+        const vData = await vRes.json();
+        const vList: Voice[] = vData.voices || [];
+        setVoices(vList);
+        if (vList.length > 0) {
+          setSelectedAgent((prev) => {
+            if (!prev) return prev;
+            const curVoice = prev.tts?.voice_id;
+            if (curVoice && vList.some((v) => v.voice_id === curVoice)) {
+              return prev;
+            }
+            return {
+              ...prev,
+              tts: { ...prev.tts, engine, voice_id: vList[0].voice_id },
+            };
+          });
+        }
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    const engine = selectedAgent?.tts?.engine;
+    if (!engine) return;
+    fetchVoicesForEngine(engine);
+  }, [selectedAgent?.tts?.engine]);
 
   const handleSelectAgent = (agent: Agent) => {
     setSelectedAgent(healAgentModels(agent, installedModels));
@@ -405,7 +446,7 @@ export const AgentsPage: React.FC = () => {
       system_prompt: 'You are a warm, concise voice AI assistant. Respond in 1-2 natural sentences.',
       llm: { model: installedModels.llm[0]?.id || '', temperature: 0.7, max_tokens: 512 },
       stt: { model: installedModels.stt[0]?.id || '', language: 'auto' },
-      tts: { engine: installedModels.tts[0]?.id || '', voice_id: voices[0]?.voice_id || '', speed: 1.0 },
+      tts: { engine: installedModels.tts[0]?.id || 'kokoro', voice_id: voices[0]?.voice_id || 'af_heart', speed: 1.0 },
       vad: { mode: 'energy', threshold: 0.045, min_silence_ms: 650 },
       audio: { echo_mode: 'laptop_speakers', barge_in: true },
       is_active: false,
@@ -1002,6 +1043,30 @@ export const AgentsPage: React.FC = () => {
                   <span className="text-xs font-semibold text-emerald-300 uppercase tracking-wider">
                     TTS Voice
                   </span>
+                  <div>
+                    <label className="text-[11px] text-slate-400 block mb-1">TTS Engine / Model</label>
+                    <select
+                      value={selectedAgent.tts.engine || 'kokoro'}
+                      onChange={(e) => {
+                        const nextEngine = e.target.value;
+                        setSelectedAgent({
+                          ...selectedAgent,
+                          tts: { ...selectedAgent.tts, engine: nextEngine },
+                        });
+                      }}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-md p-2 text-xs text-slate-200 focus:outline-none"
+                    >
+                      {installedModels.tts.length > 0 ? (
+                        installedModels.tts.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name || m.id}
+                          </option>
+                        ))
+                      ) : (
+                        <option value="kokoro">Kokoro (kokoro)</option>
+                      )}
+                    </select>
+                  </div>
                   <div>
                     <label className="text-[11px] text-slate-400 block mb-1">Voice Picker</label>
                     <select
