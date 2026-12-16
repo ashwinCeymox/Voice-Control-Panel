@@ -16,7 +16,15 @@ from typing import Any, Dict, Optional
 import urllib.error
 import urllib.request
 
-from tools.load_tts.inspector import SIGNATURES, download_model, inspect_repo
+from tools.load_tts.inspector import (
+    PYTORCH_MODELS,
+    SIGNATURES,
+    detect_backend,
+    download_model,
+    inspect_repo,
+    parse_repo_id,
+    resolve_pytorch_model,
+)
 
 MODELS_ROOT = Path("models/tts")
 REGISTRY_PATH = MODELS_ROOT / "registry.json"
@@ -58,17 +66,51 @@ def cmd_add(args: argparse.Namespace) -> int:
     info = inspect_repo(args.url)
     repo_id = info["repo_id"]
     model_name = repo_id.split("/", 1)[1]
-    model_type = args.type or info["model_type"]
+    backend = args.backend if getattr(args, "backend", "auto") != "auto" else info.get("backend", "onnx")
+    pt_match = resolve_pytorch_model(repo_id)
+    model_type = args.type or info["model_type"] or (pt_match[1]["backend"] if pt_match else None)
 
     print(f"Repository : {repo_id}")
+    print(f"Backend    : {backend}")
     print(f"Type       : {model_type or 'unknown'}")
     print(f"Size       : {_format_size(info['total_size_mb'])} ({info['total_size_mb']} MB)")
     print(f"Languages  : {', '.join(info['languages']) or 'unspecified'}")
     print(f"License    : {info['license']}")
     print(f"ONNX files : {len(info['onnx_files'])}")
 
+    if backend == "pytorch":
+        if not info["is_pytorch"] and not pt_match:
+            print("ERROR: No PyTorch weights (.safetensors/.bin/.pt) found in repository.")
+            return 1
+        target_dir = MODELS_ROOT / model_name
+        languages = (
+            [x.strip() for x in args.languages.split(",") if x.strip()]
+            if args.languages
+            else info["languages"]
+        )
+        registry = _load_registry()
+        registry[model_name] = {
+            "repo_id": repo_id,
+            "hf_repo": repo_id,
+            "backend": "pytorch",
+            "model_type": model_type or "pytorch",
+            "pip_package": pt_match[1]["pip_package"] if pt_match else "",
+            "sample_rate": pt_match[1]["sample_rate"] if pt_match else 24000,
+            "model_dir": str(target_dir),
+            "languages": languages,
+            "license": info["license"],
+            "size_mb": info["total_size_mb"],
+            "port": None,
+            "pid": None,
+            "status": "stopped",
+            "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        _save_registry(registry)
+        print(f"Registered PyTorch model. Run: python -m tools.load_tts start {model_name}")
+        return 0
+
     if not info["is_onnx"]:
-        print("ERROR: No ONNX files found. Only ONNX models are supported.")
+        print("ERROR: No ONNX files found. Use --backend pytorch for PyTorch models.")
         return 1
 
     if not model_type:
@@ -137,10 +179,58 @@ def cmd_list(_args: argparse.Namespace) -> int:
 
 def cmd_start(args: argparse.Namespace) -> int:
     registry = _load_registry()
-    entry = registry.get(args.name)
+    target_name = args.name
+    entry = registry.get(target_name)
+    requested_backend = getattr(args, "backend", "auto")
+
     if not entry:
-        print(f"ERROR: Model '{args.name}' not found in {REGISTRY_PATH}.")
-        return 1
+        pt_match = resolve_pytorch_model(target_name)
+        if pt_match is not None:
+            pt_name, pt_cfg = pt_match
+            target_name = pt_name
+            entry = registry.get(target_name) or {
+                "repo_id": pt_cfg["hf_repo"],
+                "hf_repo": pt_cfg["hf_repo"],
+                "backend": "pytorch",
+                "model_type": pt_cfg["backend"],
+                "pip_package": pt_cfg["pip_package"],
+                "sample_rate": pt_cfg["sample_rate"],
+                "model_dir": str(MODELS_ROOT / pt_name),
+                "languages": ["multilingual"],
+                "license": "unknown",
+                "size_mb": 0,
+                "port": None,
+                "pid": None,
+                "status": "stopped",
+                "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            registry[target_name] = entry
+            _save_registry(registry)
+        elif requested_backend == "pytorch":
+            repo_id = parse_repo_id(target_name) if "/" in target_name else target_name
+            short = repo_id.split("/", 1)[-1]
+            target_name = short
+            entry = {
+                "repo_id": repo_id,
+                "hf_repo": repo_id,
+                "backend": "pytorch",
+                "model_type": short.lower(),
+                "pip_package": "",
+                "sample_rate": 24000,
+                "model_dir": str(MODELS_ROOT / short),
+                "languages": [],
+                "license": "unknown",
+                "size_mb": 0,
+                "port": None,
+                "pid": None,
+                "status": "stopped",
+                "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            registry[target_name] = entry
+            _save_registry(registry)
+        else:
+            print(f"ERROR: Model '{args.name}' not found in {REGISTRY_PATH}.")
+            return 1
 
     if entry.get("status") == "running" and _is_pid_alive(entry.get("pid")):
         print(f"Already running on :{entry.get('port')}")
@@ -159,20 +249,47 @@ def cmd_start(args: argparse.Namespace) -> int:
             print("ERROR: No free ports in range 8890-8899.")
             return 1
 
-    log_path = MODELS_ROOT / f"{args.name}.log"
+    backend = (
+        requested_backend
+        if requested_backend != "auto"
+        else entry.get("backend") or detect_backend(model_name_or_repo=target_name)
+    )
+
+    log_path = MODELS_ROOT / f"{target_name}.log"
     MODELS_ROOT.mkdir(parents=True, exist_ok=True)
     log_file = open(log_path, "ab")
-    cmd = [
-        sys.executable,
-        "-m",
-        "tools.load_tts.server",
-        "--model-dir",
-        entry["model_dir"],
-        "--model-type",
-        entry["model_type"],
-        "--port",
-        str(port),
-    ]
+    if backend == "pytorch":
+        cmd = [
+            sys.executable,
+            "-m",
+            "tools.load_tts.backends.pytorch_server",
+            "--model-name",
+            target_name,
+            "--hf-repo",
+            entry.get("hf_repo") or entry["repo_id"],
+            "--backend",
+            entry.get("model_type") or "omnivoice",
+            "--pip-package",
+            entry.get("pip_package") or "",
+            "--sample-rate",
+            str(entry.get("sample_rate") or 24000),
+            "--port",
+            str(port),
+        ]
+        wait_s = 120.0
+    else:
+        cmd = [
+            sys.executable,
+            "-m",
+            "tools.load_tts.server",
+            "--model-dir",
+            entry["model_dir"],
+            "--model-type",
+            entry["model_type"],
+            "--port",
+            str(port),
+        ]
+        wait_s = 30.0
     proc = subprocess.Popen(
         cmd,
         stdout=log_file,
@@ -182,7 +299,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     log_file.close()
 
     health_url = f"http://127.0.0.1:{port}/health"
-    deadline = time.monotonic() + 30.0
+    deadline = time.monotonic() + wait_s
     healthy = False
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -198,15 +315,15 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     if not healthy:
         proc.terminate()
-        print(f"ERROR: Server failed health check within 30s. Check {log_path}")
+        print(f"ERROR: Server failed health check within {int(wait_s)}s. Check {log_path}")
         return 1
 
     entry["port"] = port
     entry["pid"] = proc.pid
     entry["status"] = "running"
     _save_registry(registry)
-    print(f"Started {args.name} on :{port}")
-    print(f"Endpoint: http://localhost:{port}/v1/audio/speech")
+    print(f"Started {target_name} on :{port} (backend={backend})")
+    print(f"Endpoint: http://localhost:{port}/v1/text-to-speech/{{voice_id}}/stream")
     return 0
 
 
@@ -304,12 +421,26 @@ def cmd_info(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -m tools.load_tts", description="Temporary ONNX TTS model loader")
+    epilog = (
+        "Usage:\n"
+        "  python -m tools.load_tts start <model>                          # auto-detect backend\n"
+        "  python -m tools.load_tts start omnivoice                        # PyTorch model\n"
+        "  python -m tools.load_tts start vits-piper-en_US-lessac-medium   # ONNX model\n"
+        "  python -m tools.load_tts stop <model>\n"
+        "  python -m tools.load_tts list"
+    )
+    parser = argparse.ArgumentParser(
+        prog="python -m tools.load_tts",
+        description="Temporary ONNX & PyTorch TTS model loader",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_add = sub.add_parser("add", help="Inspect and download an ONNX TTS model from HuggingFace")
+    p_add = sub.add_parser("add", help="Inspect and register/download a TTS model from HuggingFace")
     p_add.add_argument("url", help="HuggingFace URL or repo ID")
     p_add.add_argument("--type", help="Override detected model type")
+    p_add.add_argument("--backend", choices=["auto", "onnx", "pytorch"], default="auto", help="Backend type")
     p_add.add_argument("--languages", help="Comma-separated language codes")
     p_add.add_argument("-y", "--yes", action="store_true", help="Skip download confirmation prompt")
     p_add.set_defaults(func=cmd_add)
@@ -317,9 +448,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("list", help="List installed load-tts models")
     p_list.set_defaults(func=cmd_list)
 
-    p_start = sub.add_parser("start", help="Start a temporary TTS server")
-    p_start.add_argument("name", help="Model name in registry")
+    p_start = sub.add_parser("start", help="Start a temporary TTS server (ONNX or PyTorch)")
+    p_start.add_argument("name", help="Model name in registry or HuggingFace repo (e.g. omnivoice, k2-fsa/OmniVoice)")
     p_start.add_argument("--port", type=int, help="Port to bind (default: auto 8890-8899)")
+    p_start.add_argument("--backend", choices=["auto", "onnx", "pytorch"], default="auto", help="Backend override")
     p_start.set_defaults(func=cmd_start)
 
     p_stop = sub.add_parser("stop", help="Stop a running temporary TTS server")

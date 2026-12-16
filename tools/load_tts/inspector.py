@@ -4,10 +4,21 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+PYTORCH_MODELS: Dict[str, Dict[str, Any]] = {
+    "omnivoice": {
+        "hf_repo": "k2-fsa/OmniVoice",
+        "pip_package": "omnivoice",
+        "backend": "omnivoice",
+        "sample_rate": 24000,
+    },
+}
+
+_PYTORCH_WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth")
 
 SIGNATURES: Dict[str, List[str]] = {
     "omnivoice": ["omnivoice_backbone", "omnivoice_decoder"],
@@ -41,6 +52,37 @@ def parse_repo_id(hf_url: str) -> str:
     if len(parts) != 2:
         raise ValueError(f"Invalid HuggingFace repo ID: {hf_url}")
     return f"{parts[0]}/{parts[1]}"
+
+
+def resolve_pytorch_model(model_or_repo: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Match a short name (e.g. 'omnivoice') or HF repo/URL to a known PyTorch model config."""
+    raw = (model_or_repo or "").strip()
+    if not raw:
+        return None
+    lower = raw.lower()
+    if lower in PYTORCH_MODELS:
+        return lower, PYTORCH_MODELS[lower]
+    try:
+        repo_id = parse_repo_id(raw)
+        for name, cfg in PYTORCH_MODELS.items():
+            if cfg["hf_repo"].lower() == repo_id.lower():
+                return name, cfg
+    except ValueError:
+        pass
+    return None
+
+
+def detect_backend(repo_files: Optional[List[str]] = None, model_name_or_repo: str = "") -> str:
+    """Detect whether a model uses 'onnx' or 'pytorch' backend."""
+    if resolve_pytorch_model(model_name_or_repo) is not None:
+        return "pytorch"
+    if repo_files:
+        lower_files = [f.lower() for f in repo_files]
+        if any(f.endswith(".onnx") for f in lower_files):
+            return "onnx"
+        if any(f.endswith(_PYTORCH_WEIGHT_SUFFIXES) for f in lower_files):
+            return "pytorch"
+    return "onnx"
 
 
 def detect_type(repo_files: List[str]) -> Optional[str]:
@@ -105,6 +147,8 @@ def inspect_repo(hf_url: str) -> Dict[str, Any]:
     info = api.repo_info(repo_id, files_metadata=True)
 
     onnx_files = [f for f in files if f.lower().endswith(".onnx")]
+    is_pytorch = any(f.lower().endswith(_PYTORCH_WEIGHT_SUFFIXES) for f in files)
+    backend = detect_backend(files, repo_id)
     total_bytes = sum(getattr(s, "size", None) or 0 for s in (getattr(info, "siblings", None) or []))
     total_size_mb = round(total_bytes / (1024 * 1024), 1)
 
@@ -118,12 +162,14 @@ def inspect_repo(hf_url: str) -> Dict[str, Any]:
     return {
         "repo_id": repo_id,
         "model_type": detect_type(files),
+        "backend": backend,
         "files": files,
         "onnx_files": onnx_files,
         "total_size_mb": total_size_mb,
         "languages": _extract_languages(info, api, repo_id, files),
         "license": str(license_val),
         "is_onnx": len(onnx_files) > 0,
+        "is_pytorch": is_pytorch,
     }
 
 
