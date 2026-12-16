@@ -121,3 +121,65 @@ async def test_localtts_client_list_voices_returns_empty_when_unreachable():
     client = LocalTTSClient(http_base_url="http://127.0.0.1:59999")
     voices = await client.list_voices(model_id="pocket")
     assert voices == []
+
+
+@pytest.mark.asyncio
+async def test_resolve_voice_fallback_and_caching(monkeypatch, caplog):
+    from app.providers import localtts_client
+
+    localtts_client._engine_voices_cache.clear()
+    client = LocalTTSClient(http_base_url="http://127.0.0.1:8880")
+
+    # 1. Kokoro bypasses lookup
+    assert await client._resolve_voice("Ryan", "kokoro") == "Ryan"
+    assert await client._resolve_voice("af_heart", None) == "af_heart"
+
+    # 2. Kitten invalid voice falls back to first available & caches
+    calls = 0
+
+    class _MockAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url):
+            nonlocal calls
+            calls += 1
+            if "model_id=empty_eng" in url:
+                return Response(200, json={"voices": []})
+            return Response(
+                200,
+                json={"voices": [{"voice_id": "expr-voice-2-m"}, {"voice_id": "expr-voice-3-f"}]},
+            )
+
+    monkeypatch.setattr(localtts_client.httpx, "AsyncClient", _MockAsyncClient)
+    with caplog.at_level("WARNING"):
+        resolved = await client._resolve_voice("Ryan", "kitten")
+    assert resolved == "expr-voice-2-m"
+    assert "not available for engine 'kitten'" in caplog.text
+    assert calls == 1
+
+    # Valid voice uses cached list without another HTTP call
+    assert await client._resolve_voice("expr-voice-3-f", "kitten") == "expr-voice-3-f"
+    assert calls == 1
+
+    # 3. Empty voice list falls back to "default"
+    assert await client._resolve_voice("Ryan", "empty_eng") == "default"
+
+    # 4. Unreachable local-tts passes original voice through
+    localtts_client._engine_voices_cache.clear()
+    unreachable = LocalTTSClient(http_base_url="http://127.0.0.1:59999")
+
+    async def _raise_get(self, url):
+        raise RuntimeError("connect error")
+
+    class _FailingAsyncClient(_MockAsyncClient):
+        get = _raise_get
+
+    monkeypatch.setattr(localtts_client.httpx, "AsyncClient", _FailingAsyncClient)
+    assert await unreachable._resolve_voice("Ryan", "pocket") == "Ryan"
