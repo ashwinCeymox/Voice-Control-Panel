@@ -66,10 +66,14 @@ class StreamTTSRequest(BaseModel):
 
 class OpenAITTSRequest(BaseModel):
     model: str = ""
-    input: str
-    voice: str = "auto"
+    model_id: str = ""
+    input: str = ""
+    text: str = ""
+    voice: str = ""
+    voice_id: str = ""
     response_format: str = "wav"
     speed: float = 1.0
+    voice_settings: Optional[VoiceSettings] = None
 
 
 def resolve_omnivoice_mode(voice_id: str) -> Dict[str, str]:
@@ -100,9 +104,11 @@ def tensor_to_pcm16(audio_output: Any) -> bytes:
         arr = item.detach().cpu().float().numpy()
     else:
         arr = np.asarray(item, dtype=np.float32)
-    arr = np.squeeze(arr)
+    arr = np.atleast_1d(np.squeeze(arr))
     if arr.ndim > 1:
         arr = arr[0]
+    if arr.size == 0:
+        raise RuntimeError("PyTorch TTS model returned empty audio")
     samples_int16 = (np.clip(arr, -1.0, 1.0) * 32767.0).astype(np.int16)
     return samples_int16.tobytes()
 
@@ -119,17 +125,30 @@ def pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
 
 
 def _synthesize_pcm(text: str, voice_id: str) -> bytes:
-    if not text.strip():
-        raise HTTPException(status_code=400, detail="text is empty")
+    if not text or not text.strip():
+        raise HTTPException(status_code=400, detail="text/input is empty")
     if model is None:
         raise HTTPException(status_code=503, detail="PyTorch TTS model not initialized")
 
     mode_cfg = resolve_omnivoice_mode(voice_id)
-    if mode_cfg["mode"] == "design":
-        audio = model.generate(text=text, instruct=mode_cfg["instruct"])
-    else:
-        audio = model.generate(text=text)
-    return tensor_to_pcm16(audio)
+    logger.info(
+        "Synthesizing with %s (mode=%s, voice_id=%r, chars=%d)",
+        MODEL_NAME,
+        mode_cfg["mode"],
+        voice_id,
+        len(text),
+    )
+    try:
+        if mode_cfg["mode"] == "design":
+            audio = model.generate(text=text, instruct=mode_cfg["instruct"])
+        else:
+            audio = model.generate(text=text)
+        return tensor_to_pcm16(audio)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("PyTorch TTS synthesis failed (voice_id=%r): %s", voice_id, exc)
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}")
 
 
 @app.get("/health")
@@ -188,9 +207,20 @@ async def stream_tts(
 
 @app.post("/v1/audio/speech")
 async def openai_speech(request: OpenAITTSRequest):
-    pcm_bytes = _synthesize_pcm(request.input, request.voice)
+    resolved_text = request.input or request.text
+    resolved_voice = request.voice or request.voice_id or "auto"
+    pcm_bytes = _synthesize_pcm(resolved_text, resolved_voice)
     if request.response_format.lower() == "pcm":
-        return Response(content=pcm_bytes, media_type="audio/pcm")
+        return Response(
+            content=pcm_bytes,
+            media_type="audio/pcm",
+            headers={
+                "Content-Type": f"audio/pcm;rate={SAMPLE_RATE};encoding=signed-int;bits=16",
+                "x-audio-sample-rate": str(SAMPLE_RATE),
+                "x-audio-format": "s16le",
+                "x-audio-channels": "1",
+            },
+        )
     return Response(content=pcm_to_wav_bytes(pcm_bytes, SAMPLE_RATE), media_type="audio/wav")
 
 
@@ -219,6 +249,10 @@ def _load_model(hf_repo: str, backend_type: str) -> Any:
 
 
 def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     parser = argparse.ArgumentParser(description="load-tts PyTorch FastAPI server")
     parser.add_argument("--model-name", required=True)
     parser.add_argument("--hf-repo", required=True)
