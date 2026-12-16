@@ -16,6 +16,7 @@ import argparse
 import importlib
 import io
 import logging
+import re
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional
@@ -37,21 +38,111 @@ HF_REPO = ""
 BACKEND_TYPE = ""
 SAMPLE_RATE = 24000
 
-OMNIVOICE_VOICES: List[Dict[str, str]] = [
-    {"voice_id": "auto", "id": "auto", "name": "Auto Voice", "category": "auto", "language": "multilingual"},
-    {"voice_id": "design_female_young", "id": "design_female_young", "name": "Design: Female Young", "category": "design", "language": "multilingual"},
-    {"voice_id": "design_male_young", "id": "design_male_young", "name": "Design: Male Young", "category": "design", "language": "multilingual"},
-    {"voice_id": "design_female_old", "id": "design_female_old", "name": "Design: Female Old", "category": "design", "language": "multilingual"},
-    {"voice_id": "design_male_old", "id": "design_male_old", "name": "Design: Male Old", "category": "design", "language": "multilingual"},
-    {"voice_id": "clone", "id": "clone", "name": "Voice Clone (requires ref_audio)", "category": "clone", "language": "multilingual"},
-]
+def _slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text.strip().lower()).strip("_")
 
-_DESIGN_PRESETS: Dict[str, str] = {
-    "design_female_young": "female, young",
-    "design_male_young": "male, young",
-    "design_female_old": "female, old",
-    "design_male_old": "male, old",
-}
+
+def _extract_category_items(cat: Any) -> List[str]:
+    if isinstance(cat, dict):
+        return [str(k) for k in cat.keys()]
+    if isinstance(cat, (set, frozenset)):
+        return sorted(str(x) for x in cat)
+    if isinstance(cat, (list, tuple)):
+        return [str(x) for x in cat]
+    return []
+
+
+def build_omnivoice_voices(
+    categories: Optional[List[Any]] = None,
+) -> tuple[List[Dict[str, str]], Dict[str, str]]:
+    """Build voice entries and voice_id -> instruct map dynamically from OmniVoice _INSTRUCT_CATEGORIES."""
+    base_auto = {
+        "voice_id": "auto",
+        "id": "auto",
+        "name": "Auto Voice",
+        "category": "auto",
+        "language": "multilingual",
+        "instruct": "",
+    }
+    base_clone = {
+        "voice_id": "clone",
+        "id": "clone",
+        "name": "Voice Clone (requires ref_audio)",
+        "category": "clone",
+        "language": "multilingual",
+        "instruct": "",
+    }
+
+    if categories is None:
+        try:
+            from omnivoice.utils.voice_design import _INSTRUCT_CATEGORIES
+
+            categories = list(_INSTRUCT_CATEGORIES)
+        except Exception as exc:
+            logger.warning(
+                "Could not import omnivoice.utils.voice_design._INSTRUCT_CATEGORIES (%s); "
+                "falling back to auto and clone voices only",
+                exc,
+            )
+            return [base_auto, base_clone], {}
+
+    cats = [_extract_category_items(c) for c in categories]
+    voices: List[Dict[str, str]] = [base_auto]
+    instruct_map: Dict[str, str] = {}
+    seen_ids = {"auto", "clone"}
+
+    def _add(instruct: str, category: str) -> None:
+        vid = _slugify(instruct)
+        if not vid or vid in seen_ids:
+            return
+        seen_ids.add(vid)
+        instruct_map[vid] = instruct
+        voices.append(
+            {
+                "voice_id": vid,
+                "id": vid,
+                "name": instruct.title(),
+                "category": category,
+                "language": "multilingual",
+                "instruct": instruct,
+            }
+        )
+
+    gender_items = cats[0] if len(cats) > 0 else []
+    age_items = cats[1] if len(cats) > 1 else []
+    whisper_items = cats[3] if len(cats) > 3 else []
+    accent_items = cats[4] if len(cats) > 4 else []
+
+    # 1. Gender x Age combinations
+    for g in gender_items:
+        for a in age_items:
+            _add(f"{g}, {a}", "design")
+
+    # 2. Gender x common Accents (first 4)
+    for g in gender_items:
+        for acc in accent_items[:4]:
+            _add(f"{g}, {acc}", "accent")
+
+    # 3. Gender x Whisper
+    for g in gender_items:
+        for w in whisper_items:
+            _add(f"{g}, {w}", "whisper")
+
+    # 4. All raw individual attributes across every category
+    for idx, items in enumerate(cats):
+        cat_label = "whisper" if idx == 3 else ("accent" if idx == 4 else "design")
+        for item in items:
+            _add(item, cat_label)
+
+    voices.append(base_clone)
+    return voices, instruct_map
+
+
+DYNAMIC_VOICES: List[Dict[str, str]] = [
+    {"voice_id": "auto", "id": "auto", "name": "Auto Voice", "category": "auto", "language": "multilingual", "instruct": ""},
+    {"voice_id": "clone", "id": "clone", "name": "Voice Clone (requires ref_audio)", "category": "clone", "language": "multilingual", "instruct": ""},
+]
+_VOICE_INSTRUCT_MAP: Dict[str, str] = {}
 
 
 class VoiceSettings(BaseModel):
@@ -87,14 +178,21 @@ def resolve_omnivoice_mode(voice_id: str) -> Dict[str, str]:
             status_code=400,
             detail="Voice cloning ('clone') requires ref_audio upload, which is not yet supported.",
         )
-    if lower in _DESIGN_PRESETS:
-        return {"mode": "design", "instruct": _DESIGN_PRESETS[lower]}
-    if lower.startswith("design:"):
-        instruct = vid[len("design:") :].strip()
+    if lower.startswith("custom:"):
+        instruct = vid[len("custom:") :].strip()
         if not instruct:
-            return {"mode": "auto"}
+            raise HTTPException(
+                status_code=400,
+                detail="custom: prefix requires an instruct string (e.g. 'custom:female, low pitch').",
+            )
         return {"mode": "design", "instruct": instruct}
-    return {"mode": "auto"}
+    if lower in _VOICE_INSTRUCT_MAP:
+        return {"mode": "design", "instruct": _VOICE_INSTRUCT_MAP[lower]}
+    available = ", ".join(v["voice_id"] for v in DYNAMIC_VOICES)
+    raise HTTPException(
+        status_code=400,
+        detail=f"Unknown voice_id {voice_id!r}. Available voices: {available} (or 'custom:<instruct>').",
+    )
 
 
 def tensor_to_pcm16(audio_output: Any) -> bytes:
@@ -181,7 +279,7 @@ async def list_models():
 
 @app.get("/v1/voices")
 async def list_voices():
-    return {"voices": OMNIVOICE_VOICES}
+    return {"voices": DYNAMIC_VOICES}
 
 
 @app.post("/v1/text-to-speech/{voice_id}/stream")
@@ -262,13 +360,15 @@ def main() -> int:
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
 
-    global model, MODEL_NAME, HF_REPO, BACKEND_TYPE, SAMPLE_RATE
+    global model, MODEL_NAME, HF_REPO, BACKEND_TYPE, SAMPLE_RATE, DYNAMIC_VOICES, _VOICE_INSTRUCT_MAP
     MODEL_NAME = args.model_name
     HF_REPO = args.hf_repo
     BACKEND_TYPE = args.backend
     SAMPLE_RATE = args.sample_rate
 
     _ensure_package(args.pip_package, args.backend)
+    DYNAMIC_VOICES, _VOICE_INSTRUCT_MAP = build_omnivoice_voices()
+    logger.info("Discovered %d dynamic OmniVoice voice options", len(DYNAMIC_VOICES))
     model = _load_model(args.hf_repo, args.backend)
     logger.info("PyTorch model loaded: %s (%s), sample_rate=%s", MODEL_NAME, BACKEND_TYPE, SAMPLE_RATE)
     uvicorn.run(app, host="0.0.0.0", port=args.port)
