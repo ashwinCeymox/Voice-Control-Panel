@@ -197,17 +197,18 @@ export const AgentsPage: React.FC = () => {
                 };
               })
             : [];
-          let ttss = Array.isArray(modData.tts) ? modData.tts.map((m: any) => ({ id: m.id, name: m.name || m.id, kind: m.kind, provider: m.provider })) : [];
-          if (ttss.length === 0) {
-            try {
-              const ttsModRes = await fetchWithAuth('/v1/tts/models');
-              if (ttsModRes.ok) {
-                const ttsModData = await ttsModRes.json();
-                if (Array.isArray(ttsModData.models)) {
-                  ttss = ttsModData.models.map((m: any) => ({ id: m.id, name: m.name || m.id }));
-                }
+          let ttss: Array<{ id: string; name: string; kind?: any; provider?: any }> = [];
+          try {
+            const ttsModRes = await fetchWithAuth('/v1/tts/models');
+            if (ttsModRes.ok) {
+              const ttsModData = await ttsModRes.json();
+              if (Array.isArray(ttsModData.models) && ttsModData.models.length > 0) {
+                ttss = ttsModData.models.map((m: any) => ({ id: m.id, name: m.name || m.id }));
               }
-            } catch {}
+            }
+          } catch {}
+          if (ttss.length === 0 && Array.isArray(modData.tts)) {
+            ttss = modData.tts.map((m: any) => ({ id: m.id, name: m.name || m.id, kind: m.kind, provider: m.provider }));
           }
           const installedObj = { llm: llms, stt: stts, tts: ttss };
           setInstalledModels(installedObj);
