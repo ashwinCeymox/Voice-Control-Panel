@@ -79,7 +79,8 @@ export const TTSPlayground: React.FC = () => {
     try {
       setPreviewingId(targetVid);
       setError(null);
-      const res = await fetchWithAuth(`/v1/voices/${encodeURIComponent(targetVid)}/preview`, {
+      const previewQs = selectedModel ? `?model_id=${encodeURIComponent(selectedModel)}` : '';
+      const res = await fetchWithAuth(`/v1/voices/${encodeURIComponent(targetVid)}/preview${previewQs}`, {
         method: 'POST',
       });
       if (!res.ok) {
