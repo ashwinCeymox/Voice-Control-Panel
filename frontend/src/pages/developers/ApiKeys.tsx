@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import {
   Key, Plus, Copy, Check, Pause, Play, Trash2, RotateCcw,
-  AlertTriangle, Layers, X, Terminal
+  AlertTriangle, Layers, X
 } from 'lucide-react';
 import { fetchAdminJson } from './api';
 
@@ -72,7 +72,7 @@ export const ApiKeys: React.FC = () => {
   // One-time Plain Key reveal modal
   const [createdPlainKey, setCreatedPlainKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<boolean>(false);
-  const [copiedCurl, setCopiedCurl] = useState<boolean>(false);
+  const [_copiedCurl, _setCopiedCurl] = useState<boolean>(false);
 
   const getInitialBaseUrl = (): string => {
     if (typeof window !== 'undefined' && window.location.hostname) {
@@ -82,7 +82,7 @@ export const ApiKeys: React.FC = () => {
     }
     return 'http://127.0.0.1:8000';
   };
-  const [baseUrl, setBaseUrl] = useState<string>(getInitialBaseUrl());
+  const [_baseUrl, _setBaseUrl] = useState<string>(getInitialBaseUrl());
 
   // Rotate Modal
   const [rotateKeyId, setRotateKeyId] = useState<string | null>(null);
