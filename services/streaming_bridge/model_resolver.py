@@ -21,7 +21,7 @@ def _parse_yaml_mapping(yaml_text: str) -> Dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except ImportError:
         pass
-
+    
     result: Dict[str, Any] = {}
     in_params = False
     params: Dict[str, Any] = {}
