@@ -26,6 +26,34 @@ from app.storage.database import get_db
 logger = logging.getLogger("voice_agent.models.registry")
 
 
+def _resolve_tts_languages(model_id: str) -> List[str]:
+    """Return supported language codes/names for built-in local-tts engines."""
+    mid = (model_id or "").strip().lower()
+    if "kokoro" in mid:
+        return ["en-us", "en-gb"]
+    if "qwen" in mid:
+        return [
+            "Auto",
+            "Chinese",
+            "English",
+            "Japanese",
+            "Korean",
+            "German",
+            "French",
+            "Russian",
+            "Portuguese",
+            "Spanish",
+            "Italian",
+            "Beijing_Dialect",
+            "Sichuan_Dialect",
+        ]
+    if "pocket" in mid:
+        return ["en", "fr", "de", "it", "es", "pt"]
+    if "kitten" in mid:
+        return ["en"]
+    return ["en"]
+
+
 class ModelRegistryService:
     def __init__(self):
         self._lock = asyncio.Lock()
@@ -513,7 +541,7 @@ class ModelRegistryService:
                                 "params": "82M"
                                 if "kokoro" in mid.lower()
                                 else "unknown",
-                                "languages": ["en"],
+                                "languages": _resolve_tts_languages(mid),
                                 "size_mb": 350 if "kokoro" in mid.lower() else 100,
                                 "license": "Apache-2.0",
                                 "installed": True,
@@ -636,7 +664,7 @@ class ModelRegistryService:
                                 "engine": "custom",
                                 "runtime": "custom",
                                 "params": "custom",
-                                "languages": ["en"],
+                                "languages": ovr.get("languages") or ["en"],
                                 "size_mb": 0,
                                 "license": "unknown",
                                 "installed": True,

@@ -1,15 +1,28 @@
-import React, { useState, useEffect } from 'react';
-import { Play, Square, RefreshCw, Volume2, AlertCircle } from 'lucide-react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { Play, Square, RefreshCw, Volume2, AlertCircle, Search, ChevronDown } from 'lucide-react';
 import { StreamingPCMPlayer } from '../audio/pcmPlayer';
 import { Voice } from '../types/api';
 import { fetchWithAuth } from '../api/client';
+import { formatLanguageLabel, isFreeLanguageEngine, normalizeLangToIso } from '../utils/languageNames';
+
+interface TTSModelOption {
+  id: string;
+  name: string;
+  languages?: string[];
+  language_selectable?: boolean;
+}
 
 export const TTSPlayground: React.FC = () => {
   const [text, setText] = useState(
     'Hello! This is a test of self-hosted text to speech synthesis using Kokoro on an Apple Silicon M2.'
   );
-  const [installedModels, setInstalledModels] = useState<Array<{ id: string; name: string }>>([]);
+  const [installedModels, setInstalledModels] = useState<TTSModelOption[]>([]);
   const [selectedModel, setSelectedModel] = useState<string>('');
+  const [selectedLanguage, setSelectedLanguage] = useState<string>('');
+  const [langQuery, setLangQuery] = useState<string>('');
+  const [langOpen, setLangOpen] = useState<boolean>(false);
+  const [langActiveIdx, setLangActiveIdx] = useState<number>(0);
+  const langBoxRef = useRef<HTMLDivElement | null>(null);
   const [voices, setVoices] = useState<Voice[]>([]);
   const [voiceId, setVoiceId] = useState<string>('af_heart');
   const [speed, setSpeed] = useState<number>(1.0);
@@ -23,10 +36,71 @@ export const TTSPlayground: React.FC = () => {
     fetchTTSOptions();
   }, []);
 
+  const currentModelObj = useMemo(
+    () => installedModels.find((m) => m.id === selectedModel),
+    [installedModels, selectedModel]
+  );
+  const modelLanguages = useMemo(
+    () => (currentModelObj?.languages && currentModelObj.languages.length > 0 ? currentModelObj.languages : ['en']),
+    [currentModelObj]
+  );
+
+  // Reset language to a valid default when switching models
   useEffect(() => {
     if (!selectedModel) return;
+    const langs = modelLanguages;
+    const preferred =
+      langs.find((l) => l.toLowerCase() === 'auto') ||
+      langs.find((l) => l.toLowerCase() === 'en' || l.toLowerCase() === 'en-us') ||
+      langs[0] ||
+      '';
+    setSelectedLanguage(preferred);
+    setLangQuery('');
+    setLangOpen(false);
+    setLangActiveIdx(0);
     fetchVoicesForModel(selectedModel);
-  }, [selectedModel]);
+  }, [selectedModel, modelLanguages]);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (langBoxRef.current && !langBoxRef.current.contains(e.target as Node)) {
+        setLangOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const filteredLanguages = useMemo(() => {
+    const q = langQuery.trim().toLowerCase();
+    if (!q) return modelLanguages.slice(0, 100);
+    return modelLanguages
+      .filter((code) => formatLanguageLabel(code).toLowerCase().includes(q))
+      .slice(0, 100);
+  }, [modelLanguages, langQuery]);
+
+  const displayedVoices = useMemo(() => {
+    if (isFreeLanguageEngine(selectedModel) || !selectedLanguage) return voices;
+    const selLower = selectedLanguage.toLowerCase();
+    if (selLower === 'auto' || selLower === 'multilingual') return voices;
+    const selIso = normalizeLangToIso(selectedLanguage);
+    const matching = voices.filter((v) => {
+      const vLang = (v.language || '').toLowerCase();
+      if (vLang && vLang !== 'unknown' && vLang !== 'multilingual') {
+        return vLang === selLower || normalizeLangToIso(vLang) === selIso || vLang.startsWith(`${selIso}-`);
+      }
+      if (selLower === 'en-us') return v.voice_id.startsWith('af_') || v.voice_id.startsWith('am_');
+      if (selLower === 'en-gb') return v.voice_id.startsWith('bf_') || v.voice_id.startsWith('bm_');
+      return true;
+    });
+    return matching.length > 0 ? matching : voices;
+  }, [voices, selectedModel, selectedLanguage]);
+
+  useEffect(() => {
+    if (displayedVoices.length > 0 && !displayedVoices.some((v) => v.voice_id === voiceId)) {
+      setVoiceId(displayedVoices[0].voice_id);
+    }
+  }, [displayedVoices, voiceId]);
 
   const fetchVoicesForModel = async (modelId?: string) => {
     try {
@@ -129,6 +203,10 @@ export const TTSPlayground: React.FC = () => {
         body: JSON.stringify({
           text,
           model_id: selectedModel || undefined,
+          language:
+            selectedLanguage && !['auto', 'multilingual'].includes(selectedLanguage.toLowerCase())
+              ? selectedLanguage
+              : undefined,
           voice_settings: { speed },
         }),
       });
@@ -255,14 +333,105 @@ export const TTSPlayground: React.FC = () => {
             </select>
           </div>
 
+          {/* Language Selector: hidden for 1, dropdown for 2-20, searchable combobox for >20 */}
+          {modelLanguages.length > 1 && (
+            <div ref={langBoxRef} className="relative">
+              <label className="text-xs text-slate-300 font-medium block mb-1.5">
+                Language ({modelLanguages.length})
+              </label>
+              {modelLanguages.length <= 20 ? (
+                <select
+                  value={selectedLanguage}
+                  onChange={(e) => setSelectedLanguage(e.target.value)}
+                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                >
+                  {modelLanguages.map((code) => (
+                    <option key={code} value={code}>
+                      {formatLanguageLabel(code)}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={langOpen ? langQuery : formatLanguageLabel(selectedLanguage)}
+                      onFocus={() => {
+                        setLangOpen(true);
+                        setLangQuery('');
+                        setLangActiveIdx(0);
+                      }}
+                      onChange={(e) => {
+                        setLangQuery(e.target.value);
+                        setLangOpen(true);
+                        setLangActiveIdx(0);
+                      }}
+                      onKeyDown={(e) => {
+                        if (!langOpen) return;
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setLangActiveIdx((i) => Math.min(i + 1, Math.max(0, filteredLanguages.length - 1)));
+                        } else if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setLangActiveIdx((i) => Math.max(i - 1, 0));
+                        } else if (e.key === 'Enter' && filteredLanguages[langActiveIdx]) {
+                          e.preventDefault();
+                          setSelectedLanguage(filteredLanguages[langActiveIdx]);
+                          setLangQuery('');
+                          setLangOpen(false);
+                        } else if (e.key === 'Escape') {
+                          setLangOpen(false);
+                        }
+                      }}
+                      placeholder="Search language (e.g. Malayalam, hi, arb)..."
+                      className="w-full bg-slate-900 border border-slate-800 rounded-lg pl-8 pr-7 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                    />
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-500 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  </div>
+                  {langOpen && (
+                    <div className="absolute z-30 mt-1 w-full max-h-52 overflow-y-auto bg-slate-900 border border-slate-700 rounded-lg shadow-xl text-xs">
+                      {filteredLanguages.length === 0 ? (
+                        <div className="px-3 py-2 text-slate-500">No matching languages</div>
+                      ) : (
+                        filteredLanguages.map((code, idx) => (
+                          <button
+                            key={code}
+                            type="button"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              setSelectedLanguage(code);
+                              setLangQuery('');
+                              setLangOpen(false);
+                            }}
+                            className={`w-full text-left px-3 py-1.5 transition ${
+                              idx === langActiveIdx
+                                ? 'bg-indigo-600/30 text-indigo-200'
+                                : code === selectedLanguage
+                                ? 'bg-emerald-950/40 text-emerald-300'
+                                : 'text-slate-300 hover:bg-slate-800'
+                            }`}
+                          >
+                            {formatLanguageLabel(code)}
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Voice Picker */}
           <div>
             <label className="text-xs text-slate-300 font-medium block mb-1.5">
-              Select Voice ({voices.length})
+              Select Voice ({displayedVoices.length})
             </label>
             <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1 scrollbar-thin">
-              {voices.length > 0 ? (
-                voices.map((v) => {
+              {displayedVoices.length > 0 ? (
+                displayedVoices.map((v) => {
                   const isSelected = v.voice_id === voiceId;
                   return (
                     <div

@@ -375,11 +375,13 @@ console.log("Transcript:", data.text);`;
       if (lang === 'python') {
         return `import httpx
 
+# Optional: query GET /v1/tts/models to see each model's supported "languages" list
 url = "${bUrl}/v1/text-to-speech/${vc}/stream"
 headers = {"Authorization": f"Bearer ${key}"}
 payload = {
     "text": "Hello! Welcome to the local voice AI gateway running fully offline.",
     "model_id": "${mod}",
+    # "language": "ml",  # optional; valid values vary per model (see GET /v1/tts/models)
     "voice_settings": {"speed": 1.0},
 }
 
@@ -394,7 +396,8 @@ print("Saved output.pcm (24 kHz, 16-bit PCM mono)")
       }
 
       if (lang === 'curl') {
-        return `curl -X POST "${bUrl}/v1/text-to-speech/${vc}/stream" \\
+        return `# Optional "language" varies per model; check GET /v1/tts/models for supported values
+curl -X POST "${bUrl}/v1/text-to-speech/${vc}/stream" \\
   -H "Authorization: Bearer ${key}" \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -405,7 +408,8 @@ print("Saved output.pcm (24 kHz, 16-bit PCM mono)")
       }
 
       if (lang === 'javascript') {
-        return `const res = await fetch("${bUrl}/v1/text-to-speech/${vc}/stream", {
+        return `// Optional "language" varies per model; fetch GET /v1/tts/models for each model's supported languages
+const res = await fetch("${bUrl}/v1/text-to-speech/${vc}/stream", {
   method: "POST",
   headers: {
     "Authorization": "Bearer ${key}",
@@ -414,6 +418,7 @@ print("Saved output.pcm (24 kHz, 16-bit PCM mono)")
   body: JSON.stringify({
     text: "Hello from local voice agent.",
     model_id: "${mod}",
+    // language: "ml", // optional
   }),
 });
 

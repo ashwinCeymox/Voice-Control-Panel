@@ -92,6 +92,7 @@ async def text_to_speech_stream(
                     voice_id=target_voice,
                     model_id=target_engine,
                     speed=speed,
+                    language=request.language,
                 )
                 headers = {
                     "Content-Type": "audio/pcm;rate=24000;encoding=signed-int;bits=16",
@@ -259,8 +260,26 @@ async def preview_voice(
 @router.get("/v1/tts/models", response_model=TTSModelListResponse)
 async def get_tts_models(key: ApiKeyRecord = Depends(require_scope("tts"))):
     tts_models = await model_registry.list_models(task="tts", available=True)
-    models = [{"id": m["id"], "name": m.get("display_name") or m["id"]} for m in tts_models]
+    models = []
+    for m in tts_models:
+        langs = m.get("languages") or ["en"]
+        models.append(
+            {
+                "id": m["id"],
+                "name": m.get("display_name") or m["id"],
+                "languages": langs,
+                "language_selectable": len(langs) > 1,
+            }
+        )
     if not models:
         default_id = settings.LOCAL_TTS_MODEL or "kokoro"
-        models = [{"id": default_id, "name": default_id.title()}]
+        default_langs = ["en-us", "en-gb"] if "kokoro" in default_id.lower() else ["en"]
+        models = [
+            {
+                "id": default_id,
+                "name": default_id.title(),
+                "languages": default_langs,
+                "language_selectable": len(default_langs) > 1,
+            }
+        ]
     return TTSModelListResponse(models=models)

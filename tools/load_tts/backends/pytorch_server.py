@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import inspect
 import io
 import logging
 import re
@@ -152,6 +153,7 @@ class VoiceSettings(BaseModel):
 class StreamTTSRequest(BaseModel):
     text: str
     model_id: str = ""
+    language: Optional[str] = None
     voice_settings: Optional[VoiceSettings] = None
 
 
@@ -162,6 +164,7 @@ class OpenAITTSRequest(BaseModel):
     text: str = ""
     voice: str = ""
     voice_id: str = ""
+    language: Optional[str] = None
     response_format: str = "wav"
     speed: float = 1.0
     voice_settings: Optional[VoiceSettings] = None
@@ -222,25 +225,41 @@ def pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
     return buf.read()
 
 
-def _synthesize_pcm(text: str, voice_id: str) -> bytes:
+def _synthesize_pcm(text: str, voice_id: str, language: Optional[str] = None) -> bytes:
     if not text or not text.strip():
         raise HTTPException(status_code=400, detail="text/input is empty")
     if model is None:
         raise HTTPException(status_code=503, detail="PyTorch TTS model not initialized")
 
     mode_cfg = resolve_omnivoice_mode(voice_id)
+    clean_lang = (language or "").strip()
+    if clean_lang.lower() in ("", "auto", "multilingual"):
+        clean_lang = ""
+
     logger.info(
-        "Synthesizing with %s (mode=%s, voice_id=%r, chars=%d)",
+        "Synthesizing with %s (mode=%s, voice_id=%r, language=%r, chars=%d)",
         MODEL_NAME,
         mode_cfg["mode"],
         voice_id,
+        clean_lang or None,
         len(text),
     )
     try:
+        gen_kwargs: Dict[str, Any] = {"text": text}
         if mode_cfg["mode"] == "design":
-            audio = model.generate(text=text, instruct=mode_cfg["instruct"])
-        else:
-            audio = model.generate(text=text)
+            gen_kwargs["instruct"] = mode_cfg["instruct"]
+        if clean_lang:
+            try:
+                params = inspect.signature(model.generate).parameters
+                if "language" in params:
+                    gen_kwargs["language"] = clean_lang
+                elif "lang" in params:
+                    gen_kwargs["lang"] = clean_lang
+                else:
+                    gen_kwargs["language"] = clean_lang
+            except (TypeError, ValueError):
+                gen_kwargs["language"] = clean_lang
+        audio = model.generate(**gen_kwargs)
         return tensor_to_pcm16(audio)
     except HTTPException:
         raise
@@ -288,7 +307,7 @@ async def stream_tts(
     request: StreamTTSRequest,
     output_format: str = Query(default="pcm_24000"),
 ):
-    pcm_bytes = _synthesize_pcm(request.text, voice_id)
+    pcm_bytes = _synthesize_pcm(request.text, voice_id, language=request.language)
     if output_format.startswith("wav"):
         return Response(content=pcm_to_wav_bytes(pcm_bytes, SAMPLE_RATE), media_type="audio/wav")
     return Response(
@@ -307,7 +326,7 @@ async def stream_tts(
 async def openai_speech(request: OpenAITTSRequest):
     resolved_text = request.input or request.text
     resolved_voice = request.voice or request.voice_id or "auto"
-    pcm_bytes = _synthesize_pcm(resolved_text, resolved_voice)
+    pcm_bytes = _synthesize_pcm(resolved_text, resolved_voice, language=request.language)
     if request.response_format.lower() == "pcm":
         return Response(
             content=pcm_bytes,

@@ -59,6 +59,10 @@ class TTSRequest(BaseModel):
     model_id: Optional[str] = Field(
         default=None, description="TTS engine model ID (kokoro, pocket, etc.)"
     )
+    language: Optional[str] = Field(
+        default=None,
+        description="Optional target language code or name (engine-dependent; see GET /v1/tts/models)",
+    )
     voice_settings: Optional[VoiceSettings] = Field(default_factory=VoiceSettings)
 
 

@@ -183,3 +183,76 @@ async def test_resolve_voice_fallback_and_caching(monkeypatch, caplog):
 
     monkeypatch.setattr(localtts_client.httpx, "AsyncClient", _FailingAsyncClient)
     assert await unreachable._resolve_voice("Ryan", "pocket") == "Ryan"
+
+
+@pytest.mark.asyncio
+async def test_tts_models_include_languages_and_request_passes_language(monkeypatch):
+    from app.services.model_registry import _resolve_tts_languages
+    from tools.load_tts.backends import pytorch_server as ps
+    import numpy as np
+
+    assert _resolve_tts_languages("kokoro") == ["en-us", "en-gb"]
+    assert "Sichuan_Dialect" in _resolve_tts_languages("qwen")
+    assert len(_resolve_tts_languages("qwen")) == 13
+    assert _resolve_tts_languages("pocket") == ["en", "fr", "de", "it", "es", "pt"]
+    assert _resolve_tts_languages("kitten") == ["en"]
+
+    monkeypatch.setattr(
+        model_registry,
+        "list_models",
+        AsyncMock(
+            return_value=[
+                {"id": "kokoro", "display_name": "Kokoro", "languages": ["en-us", "en-gb"]},
+                {"id": "kitten", "display_name": "Kitten", "languages": ["en"]},
+                {"id": "loadtts:omnivoice", "display_name": "omnivoice (load-tts)", "languages": ["en", "ml", "hi", "arb"]},
+            ]
+        ),
+    )
+    monkeypatch.setattr(model_registry, "probe_tts_engine", AsyncMock(return_value=(True, None)))
+    synth_mock = AsyncMock(return_value=b"\x00\x01" * 100)
+    monkeypatch.setattr("app.api.tts.tts_client.synthesize_http", synth_mock)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r_models = await client.get("/v1/tts/models", headers=AUTH_HEADER)
+        assert r_models.status_code == 200
+        mods = {m["id"]: m for m in r_models.json()["models"]}
+        assert mods["kokoro"]["languages"] == ["en-us", "en-gb"]
+        assert mods["kokoro"]["language_selectable"] is True
+        assert mods["kitten"]["language_selectable"] is False
+        assert mods["loadtts:omnivoice"]["languages"] == ["en", "ml", "hi", "arb"]
+
+        # Backwards-compatible: no language sent -> language=None
+        r_no_lang = await client.post(
+            "/v1/text-to-speech/af_heart/stream",
+            headers=AUTH_HEADER,
+            json={"text": "Hello", "model_id": "kokoro"},
+        )
+        assert r_no_lang.status_code == 200
+        assert synth_mock.call_args_list[-1].kwargs["language"] is None
+
+        # Explicit language passed through
+        r_lang = await client.post(
+            "/v1/text-to-speech/auto/stream",
+            headers=AUTH_HEADER,
+            json={"text": "നമസ്കാരം", "model_id": "loadtts:omnivoice", "language": "ml"},
+        )
+        assert r_lang.status_code == 200
+        assert synth_mock.call_args_list[-1].kwargs["language"] == "ml"
+
+    # PyTorch OmniVoice server passes language to model.generate()
+    seen_kwargs = []
+
+    class FakeOmniLang:
+        def generate(self, text, instruct=None, language=None):
+            seen_kwargs.append({"text": text, "instruct": instruct, "language": language})
+            return [np.zeros((1, 2400), dtype=np.float32)]
+
+    ps.model = FakeOmniLang()
+    async with AsyncClient(transport=ASGITransport(app=ps.app), base_url="http://test") as pclient:
+        r_ml = await pclient.post(
+            "/v1/audio/speech",
+            json={"input": "നമസ്കാരം", "voice": "auto", "language": "ml", "response_format": "pcm"},
+        )
+        assert r_ml.status_code == 200
+        assert seen_kwargs[-1]["language"] == "ml"

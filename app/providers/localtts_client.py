@@ -135,18 +135,19 @@ class LocalTTSClient:
         voice_id: Optional[str] = None,
         model_id: Optional[str] = None,
         speed: float = 1.0,
+        language: Optional[str] = None,
         _gate_already_held: bool = False,
     ) -> bytes:
         """One-shot HTTP speech synthesis returning raw PCM (24kHz, 16-bit signed mono)."""
         if _gate_already_held:
             return await self._do_synthesize_http(
-                text=text, voice_id=voice_id, model_id=model_id, speed=speed
+                text=text, voice_id=voice_id, model_id=model_id, speed=speed, language=language
             )
         target_model = model_id or settings.LOCAL_TTS_MODEL
         gate = await get_tts_gate(target_model)
         async with gate:
             return await self._do_synthesize_http(
-                text=text, voice_id=voice_id, model_id=model_id, speed=speed
+                text=text, voice_id=voice_id, model_id=model_id, speed=speed, language=language
             )
 
     async def _do_synthesize_http(
@@ -155,6 +156,7 @@ class LocalTTSClient:
         voice_id: Optional[str] = None,
         model_id: Optional[str] = None,
         speed: float = 1.0,
+        language: Optional[str] = None,
     ) -> bytes:
         target_voice = voice_id or settings.LOCAL_TTS_VOICE_ID
         target_model = model_id or settings.LOCAL_TTS_MODEL
@@ -162,18 +164,20 @@ class LocalTTSClient:
         # Route load-tts models to their own port (OpenAI-compatible API)
         if target_model and target_model.lower().startswith("loadtts:"):
             return await self._synthesize_loadtts(
-                text=text, model_id=target_model, voice_id=target_voice, speed=speed
+                text=text, model_id=target_model, voice_id=target_voice, speed=speed, language=language
             )
 
         target_voice = await self._resolve_voice(target_voice, target_model)
 
         url = f"{self.http_base_url}/v1/text-to-speech/{target_voice}/stream"
 
-        payload = {
+        payload: Dict[str, object] = {
             "text": text,
             "model_id": target_model,
             "voice_settings": {"speed": speed},
         }
+        if language and language.strip():
+            payload["language"] = language.strip()
 
         try:
             # 120s read timeout allows initial Hugging Face Kokoro-82M weight download on first synthesis
@@ -224,6 +228,7 @@ class LocalTTSClient:
         model_id: str,
         voice_id: str = "default",
         speed: float = 1.0,
+        language: Optional[str] = None,
     ) -> bytes:
         """Synthesize via a load-tts model running on its own port."""
         import json as _json
@@ -246,12 +251,14 @@ class LocalTTSClient:
 
         port = entry["port"]
         url = f"http://127.0.0.1:{port}/v1/audio/speech"
-        payload = {
+        payload: Dict[str, object] = {
             "input": text,
             "voice": voice_id or "default",
             "speed": speed,
             "response_format": "pcm",
         }
+        if language and language.strip():
+            payload["language"] = language.strip()
 
         try:
             timeout_cfg = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
