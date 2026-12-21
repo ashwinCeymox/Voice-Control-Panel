@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import importlib
 import inspect
 import io
@@ -38,6 +39,18 @@ MODEL_NAME = ""
 HF_REPO = ""
 BACKEND_TYPE = ""
 SAMPLE_RATE = 24000
+_max_concurrent: int = 1
+_gpu_semaphore: Optional[asyncio.Semaphore] = None
+_gpu_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_gpu_semaphore() -> asyncio.Semaphore:
+    global _gpu_semaphore, _gpu_semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _gpu_semaphore is None or _gpu_semaphore_loop is not loop:
+        _gpu_semaphore = asyncio.Semaphore(max(1, _max_concurrent))
+        _gpu_semaphore_loop = loop
+    return _gpu_semaphore
 
 def _slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.strip().lower()).strip("_")
@@ -307,7 +320,10 @@ async def stream_tts(
     request: StreamTTSRequest,
     output_format: str = Query(default="pcm_24000"),
 ):
-    pcm_bytes = _synthesize_pcm(request.text, voice_id, language=request.language)
+    async with _get_gpu_semaphore():
+        pcm_bytes = await asyncio.to_thread(
+            _synthesize_pcm, request.text, voice_id, language=request.language
+        )
     if output_format.startswith("wav"):
         return Response(content=pcm_to_wav_bytes(pcm_bytes, SAMPLE_RATE), media_type="audio/wav")
     return Response(
@@ -326,7 +342,10 @@ async def stream_tts(
 async def openai_speech(request: OpenAITTSRequest):
     resolved_text = request.input or request.text
     resolved_voice = request.voice or request.voice_id or "auto"
-    pcm_bytes = _synthesize_pcm(resolved_text, resolved_voice, language=request.language)
+    async with _get_gpu_semaphore():
+        pcm_bytes = await asyncio.to_thread(
+            _synthesize_pcm, resolved_text, resolved_voice, language=request.language
+        )
     if request.response_format.lower() == "pcm":
         return Response(
             content=pcm_bytes,
@@ -351,15 +370,30 @@ def _ensure_package(pip_package: str, import_name: str) -> None:
         subprocess.check_call([sys.executable, "-m", "pip", "install", pip_package])
 
 
+def _configure_cuda_inference() -> None:
+    import torch
+
+    if not torch.cuda.is_available():
+        return
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+
+
 def _load_model(hf_repo: str, backend_type: str) -> Any:
     import torch
 
     if backend_type == "omnivoice":
         from omnivoice import OmniVoice
 
-        device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        dtype = torch.float16 if torch.cuda.is_available() else torch.float32
-        logger.info("Loading OmniVoice (%s) on %s (%s)...", hf_repo, device, dtype)
+        _configure_cuda_inference()
+        if torch.cuda.is_available():
+            device = "cuda:0"
+            dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        else:
+            device = "cpu"
+            dtype = torch.float32
+        logger.info("Loading OmniVoice (%s) on %s (dtype=%s)...", hf_repo, device, dtype)
         return OmniVoice.from_pretrained(hf_repo, device_map=device, dtype=dtype)
 
     raise ValueError(f"Unsupported PyTorch TTS backend: {backend_type}")
@@ -376,14 +410,18 @@ def main() -> int:
     parser.add_argument("--backend", default="omnivoice")
     parser.add_argument("--pip-package", default="")
     parser.add_argument("--sample-rate", type=int, default=24000)
+    parser.add_argument("--max-concurrent", type=int, default=1)
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
 
-    global model, MODEL_NAME, HF_REPO, BACKEND_TYPE, SAMPLE_RATE, DYNAMIC_VOICES, _VOICE_INSTRUCT_MAP
+    global model, MODEL_NAME, HF_REPO, BACKEND_TYPE, SAMPLE_RATE, _max_concurrent, _gpu_semaphore, _gpu_semaphore_loop, DYNAMIC_VOICES, _VOICE_INSTRUCT_MAP
     MODEL_NAME = args.model_name
     HF_REPO = args.hf_repo
     BACKEND_TYPE = args.backend
     SAMPLE_RATE = args.sample_rate
+    _max_concurrent = max(1, args.max_concurrent)
+    _gpu_semaphore = None
+    _gpu_semaphore_loop = None
 
     _ensure_package(args.pip_package, args.backend)
     DYNAMIC_VOICES, _VOICE_INSTRUCT_MAP = build_omnivoice_voices()
