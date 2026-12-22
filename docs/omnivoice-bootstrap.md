@@ -44,6 +44,20 @@ sleep 60 && bash /tmp/bench.sh fork
 paste /tmp/bench_pypi.txt /tmp/bench_fork.txt
 ```
 
+## Automated A/B Benchmark (`scripts/bench_omnivoice.py`)
+
+```bash
+cd /agent/Voice-Control-Panel && git pull
+python scripts/bench_omnivoice.py pypi
+python scripts/bench_omnivoice.py fork
+python scripts/bench_omnivoice.py compare
+```
+
+Then start the winning engine:
+```bash
+python -m tools.load_tts stop OmniVoice && python -m tools.load_tts start OmniVoice --engine <winner>
+```
+
 ## Instant Rollback
 
 ```bash
