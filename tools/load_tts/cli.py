@@ -56,6 +56,35 @@ def _save_registry(registry: Dict[str, Dict[str, Any]]) -> None:
     REGISTRY_PATH.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
 
 
+def _lookup_registry_entry(
+    registry: Dict[str, Dict[str, Any]],
+    name: str,
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Look up a model in registry.json case-insensitively."""
+    if name in registry:
+        return name, registry[name]
+    lower = name.strip().lower()
+    for key, val in registry.items():
+        if key.strip().lower() == lower:
+            return key, val
+    return None, None
+
+
+def _ensure_torch_in_interpreter() -> bool:
+    """Return True if current Python interpreter can import torch."""
+    try:
+        import importlib
+
+        importlib.import_module("torch")
+        return True
+    except ImportError:
+        print(
+            "ERROR: This Python has no torch. Run load-tts with system Python "
+            "(/usr/bin/python3) or deactivate the venv."
+        )
+        return False
+
+
 def _is_pid_alive(pid: Optional[int]) -> bool:
     if not pid:
         return False
@@ -89,6 +118,8 @@ def cmd_add(args: argparse.Namespace) -> int:
     print(f"ONNX files : {len(info['onnx_files'])}")
 
     if backend == "pytorch":
+        if not _ensure_torch_in_interpreter():
+            return 1
         if not info["is_pytorch"] and not pt_match:
             print("ERROR: No PyTorch weights (.safetensors/.bin/.pt) found in repository.")
             return 1
@@ -189,33 +220,39 @@ def cmd_list(_args: argparse.Namespace) -> int:
 
 def cmd_start(args: argparse.Namespace) -> int:
     registry = _load_registry()
-    target_name = args.name
-    entry = registry.get(target_name)
+    target_name, entry = _lookup_registry_entry(registry, args.name)
+    if target_name is None:
+        target_name = args.name
     requested_backend = getattr(args, "backend", "auto")
 
     if not entry:
         pt_match = resolve_pytorch_model(target_name)
         if pt_match is not None:
             pt_name, pt_cfg = pt_match
-            target_name = pt_name
-            entry = registry.get(target_name) or {
-                "repo_id": pt_cfg["hf_repo"],
-                "hf_repo": pt_cfg["hf_repo"],
-                "backend": "pytorch",
-                "model_type": pt_cfg["backend"],
-                "pip_package": pt_cfg["pip_package"],
-                "sample_rate": pt_cfg["sample_rate"],
-                "model_dir": str(MODELS_ROOT / pt_name),
-                "languages": ["multilingual"],
-                "license": "unknown",
-                "size_mb": 0,
-                "port": None,
-                "pid": None,
-                "status": "stopped",
-                "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            }
-            registry[target_name] = entry
-            _save_registry(registry)
+            matched_key, matched_entry = _lookup_registry_entry(registry, pt_name)
+            if matched_key and matched_entry:
+                target_name = matched_key
+                entry = matched_entry
+            else:
+                target_name = pt_name
+                entry = {
+                    "repo_id": pt_cfg["hf_repo"],
+                    "hf_repo": pt_cfg["hf_repo"],
+                    "backend": "pytorch",
+                    "model_type": pt_cfg["backend"],
+                    "pip_package": pt_cfg["pip_package"],
+                    "sample_rate": pt_cfg["sample_rate"],
+                    "model_dir": str(MODELS_ROOT / pt_name),
+                    "languages": ["multilingual"],
+                    "license": "unknown",
+                    "size_mb": 0,
+                    "port": None,
+                    "pid": None,
+                    "status": "stopped",
+                    "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+                registry[target_name] = entry
+                _save_registry(registry)
         elif requested_backend == "pytorch":
             repo_id = parse_repo_id(target_name) if "/" in target_name else target_name
             short = repo_id.split("/", 1)[-1]
@@ -269,6 +306,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     MODELS_ROOT.mkdir(parents=True, exist_ok=True)
     log_file = open(log_path, "ab")
     if backend == "pytorch":
+        if not _ensure_torch_in_interpreter():
+            return 1
         requested_engine = getattr(args, "engine", None)
         engine_source = (
             requested_engine
@@ -351,8 +390,8 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 def cmd_stop(args: argparse.Namespace) -> int:
     registry = _load_registry()
-    entry = registry.get(args.name)
-    if not entry:
+    reg_key, entry = _lookup_registry_entry(registry, args.name)
+    if not entry or not reg_key:
         print(f"ERROR: Model '{args.name}' not found in {REGISTRY_PATH}.")
         return 1
 
@@ -384,40 +423,41 @@ def cmd_stop(args: argparse.Namespace) -> int:
     entry["status"] = "stopped"
     entry["pid"] = None
     _save_registry(registry)
-    print(f"Stopped {args.name} (was on :{old_port})")
+    print(f"Stopped {reg_key} (was on :{old_port})")
     return 0
 
 
 def cmd_remove(args: argparse.Namespace) -> int:
     registry = _load_registry()
-    entry = registry.get(args.name)
-    if not entry:
+    reg_key, entry = _lookup_registry_entry(registry, args.name)
+    if not entry or not reg_key:
         print(f"ERROR: Model '{args.name}' not found in {REGISTRY_PATH}.")
         return 1
 
     if entry.get("status") == "running" and _is_pid_alive(entry.get("pid")):
-        stop_args = argparse.Namespace(name=args.name, force=False)
+        stop_args = argparse.Namespace(name=reg_key, force=False)
         cmd_stop(stop_args)
         registry = _load_registry()
-        entry = registry.get(args.name, entry)
+        _, entry = _lookup_registry_entry(registry, reg_key)
+        entry = entry or {}
 
-    model_dir = Path(entry.get("model_dir", MODELS_ROOT / args.name))
+    model_dir = Path(entry.get("model_dir", MODELS_ROOT / reg_key))
     if model_dir.exists():
         shutil.rmtree(model_dir)
-    log_path = MODELS_ROOT / f"{args.name}.log"
+    log_path = MODELS_ROOT / f"{reg_key}.log"
     if log_path.exists():
         log_path.unlink()
 
-    registry.pop(args.name, None)
+    registry.pop(reg_key, None)
     _save_registry(registry)
-    print(f"Removed {args.name}")
+    print(f"Removed {reg_key}")
     return 0
 
 
 def cmd_info(args: argparse.Namespace) -> int:
     registry = _load_registry()
-    entry = registry.get(args.name)
-    if not entry:
+    reg_key, entry = _lookup_registry_entry(registry, args.name)
+    if not entry or not reg_key:
         print(f"ERROR: Model '{args.name}' not found in {REGISTRY_PATH}.")
         return 1
 
@@ -426,7 +466,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     if status == "running" and not _is_pid_alive(pid):
         status = "stopped"
 
-    print(f"Name      : {args.name}")
+    print(f"Name      : {reg_key}")
     print(f"Type      : {entry.get('model_type')}")
     print(f"HF Repo   : https://huggingface.co/{entry.get('repo_id')}")
     print(f"Path      : {entry.get('model_dir')}")

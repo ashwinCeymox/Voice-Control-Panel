@@ -8,8 +8,6 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from huggingface_hub import HfApi, hf_hub_download, snapshot_download
-
 OMNIVOICE_FORK_COMMIT = "94c3710a13247cc9dd46df55dbfab6d4fc5237da"
 OMNIVOICE_ENGINE_SOURCES: Dict[str, str] = {
     "pypi": "omnivoice",
@@ -122,7 +120,8 @@ def detect_type(repo_files: List[str]) -> Optional[str]:
     return None
 
 
-def _extract_languages(info: Any, api: HfApi, repo_id: str, files: List[str]) -> List[str]:
+def _extract_languages(info: Any, api: Any, repo_id: str, files: List[str]) -> List[str]:
+    from huggingface_hub import hf_hub_download
     card_data = getattr(info, "card_data", None)
     if card_data is not None:
         lang = getattr(card_data, "language", None)
@@ -161,6 +160,8 @@ def _extract_languages(info: Any, api: HfApi, repo_id: str, files: List[str]) ->
 
 def inspect_repo(hf_url: str) -> Dict[str, Any]:
     """Inspect a HuggingFace repo for ONNX TTS compatibility, size, type, and metadata."""
+    from huggingface_hub import HfApi
+
     repo_id = parse_repo_id(hf_url)
     api = HfApi()
     files = list(api.list_repo_files(repo_id))
@@ -209,6 +210,8 @@ def _should_download(filename: str, onnx_only: bool) -> bool:
 
 def download_model(repo_id: str, target_dir: Path, onnx_only: bool = True) -> Path:
     """Download ONNX TTS model files from HuggingFace into target_dir."""
+    from huggingface_hub import snapshot_download
+
     target_dir = Path(target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     if onnx_only:

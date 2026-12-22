@@ -22,6 +22,32 @@ KOKORO_VOICE_PREFIXES = ("af_", "am_", "bf_", "bm_")
 LOG_ERROR_RE = re.compile(r"Traceback|Error|OSError|EntryNotFound|qwen", re.IGNORECASE)
 
 
+def parse_torch_version(torch_ver: str) -> Tuple[str, str]:
+    """Split '2.10.0+cu128' into ('2.10.0', 'cu128'); returns (base, '') if no suffix."""
+    raw = (torch_ver or "").strip()
+    if "+" in raw:
+        base, tag = raw.split("+", 1)
+        return base.strip(), tag.strip()
+    return raw, ""
+
+
+def build_torchaudio_fix_cmd(pip_cmd: str, torch_ver: str) -> str:
+    """Build exact --no-deps --force-reinstall command matching the venv's torch."""
+    base, cu_tag = parse_torch_version(torch_ver)
+    if not base:
+        return f"{pip_cmd} install --no-deps --force-reinstall torchaudio==<torch_version>"
+    cmd = f"{pip_cmd} install --no-deps --force-reinstall torchaudio=={base}"
+    if cu_tag:
+        cmd += f" --index-url https://download.pytorch.org/whl/{cu_tag}"
+    return cmd
+
+
+def is_torchaudio_import_failure(output: str) -> bool:
+    """Return True if an import traceback was caused by torchaudio / libtorchaudio."""
+    lower = (output or "").lower()
+    return "libtorchaudio" in lower or "torchaudio" in lower
+
+
 def has_kokoro_default_in_models_py(source: str) -> bool:
     """Return True if TTSRequest.model_id in models.py defaults to 'kokoro'."""
     m = re.search(r"class\s+TTSRequest\b[\s\S]*?(?=\nclass\s|\Z)", source)
@@ -129,15 +155,32 @@ def main() -> int:
             qwen_import_ok = True
             record(4, "PASS", "qwen_tts importable in local-tts venv")
         else:
-            err_line = (r4.stderr or r4.stdout or "").strip().splitlines()[-1:] or ["import failed"]
-            record(
-                4,
-                "FAIL",
-                "qwen_tts importable in local-tts venv",
-                err_line[0],
-                fix=f"{venv_pip} install qwen_tts",
-                priority=10,
-            )
+            full_err = (r4.stderr or r4.stdout or "").strip()
+            err_line = full_err.splitlines()[-1:] or ["import failed"]
+            if is_torchaudio_import_failure(full_err):
+                r_tv = subprocess.run(
+                    [str(venv_python), "-c", "import torch; print(torch.__version__)"],
+                    capture_output=True,
+                    text=True,
+                )
+                tv = (r_tv.stdout or "").strip() if r_tv.returncode == 0 else ""
+                record(
+                    4,
+                    "FAIL",
+                    "qwen_tts importable in local-tts venv",
+                    f"blocked by torchaudio ({err_line[0]})",
+                    fix=build_torchaudio_fix_cmd(str(venv_pip), tv),
+                    priority=20,
+                )
+            else:
+                record(
+                    4,
+                    "FAIL",
+                    "qwen_tts importable in local-tts venv",
+                    err_line[0],
+                    fix=f"{venv_pip} install qwen_tts",
+                    priority=10,
+                )
     else:
         record(4, "SKIP", "qwen_tts importable in local-tts venv", "venv missing")
 
@@ -165,7 +208,7 @@ def main() -> int:
                     "WARN",
                     "torch / torchaudio versions match",
                     f"torch={torch_ver} vs torchaudio={ta_ver}",
-                    fix=f"{venv_pip} install torchaudio=={torch_ver}",
+                    fix=build_torchaudio_fix_cmd(str(venv_pip), torch_ver),
                 )
         else:
             err_lines = (r5.stderr or r5.stdout or "").strip().splitlines()
@@ -175,13 +218,13 @@ def main() -> int:
                 capture_output=True,
                 text=True,
             )
-            tv = (r_tv.stdout or "").strip() if r_tv.returncode == 0 else "<torch_version>"
+            tv = (r_tv.stdout or "").strip() if r_tv.returncode == 0 else ""
             record(
                 5,
                 "FAIL",
                 "torchaudio loads in local-tts venv",
                 last_err,
-                fix=f"{venv_pip} uninstall -y torchaudio  # or: {venv_pip} install torchaudio=={tv}",
+                fix=build_torchaudio_fix_cmd(str(venv_pip), tv),
                 priority=20,
             )
             record(6, "SKIP", "torch / torchaudio versions match", "torchaudio failed to load")

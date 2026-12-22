@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -533,25 +534,37 @@ def _clear_imported_module(prefix: str) -> None:
             sys.modules.pop(mod_name, None)
 
 
-def _run_pip_install_no_deps(spec: str) -> None:
-    cmd = [
-        sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "--no-deps",
-        "--force-reinstall",
-        "--break-system-packages",
-        spec,
-    ]
+def _run_pip_install(pip_args: List[str]) -> None:
+    cmd = [sys.executable, "-m", "pip", "install", "--break-system-packages", *pip_args]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 and "no such option: --break-system-packages" in (res.stderr or "").lower():
         cmd.remove("--break-system-packages")
         res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(
-            f"pip install --no-deps failed for {spec!r}: {(res.stderr or res.stdout or '').strip()}"
+            f"pip install failed ({' '.join(pip_args)}): {(res.stderr or res.stdout or '').strip()}"
         )
+
+
+def _build_torch_constraints() -> Optional[Path]:
+    """Write a temporary pip constraints file pinning installed torch/torchaudio versions."""
+    lines: List[str] = []
+    for pkg in ("torch", "torchaudio"):
+        try:
+            mod = importlib.import_module(pkg)
+            ver = getattr(mod, "__version__", None)
+            if ver:
+                lines.append(f"{pkg}=={ver}")
+        except ImportError:
+            pass
+    if not lines:
+        return None
+    tf = tempfile.NamedTemporaryFile("w", suffix=".txt", prefix="ov_constraints_", delete=False)
+    try:
+        tf.write("\n".join(lines) + "\n")
+    finally:
+        tf.close()
+    return Path(tf.name)
 
 
 def _ensure_package(pip_package: str, import_name: str, engine_source: str = "pypi") -> None:
@@ -561,13 +574,30 @@ def _ensure_package(pip_package: str, import_name: str, engine_source: str = "py
         if installed == source_key:
             logger.info("OmniVoice package already matches engine=%s", source_key)
             return
-        logger.info(
-            "Switching OmniVoice package: installed=%r -> target=%r (%s)",
-            installed,
-            source_key,
-            spec,
-        )
-        _run_pip_install_no_deps(spec)
+
+        if installed is None:
+            # First install on fresh pod: install with deps, protecting torch/torchaudio
+            logger.info("First install of OmniVoice (%s): %s", source_key, spec)
+            constraints_path = _build_torch_constraints()
+            try:
+                args = ["-c", str(constraints_path), spec] if constraints_path else [spec]
+                _run_pip_install(args)
+            finally:
+                if constraints_path and constraints_path.exists():
+                    constraints_path.unlink(missing_ok=True)
+        else:
+            # Engine switch: omnivoice already present -> --no-deps to preserve torch/torchaudio
+            logger.info(
+                "Switching OmniVoice package: installed=%r -> target=%r (%s)",
+                installed,
+                source_key,
+                spec,
+            )
+            _run_pip_install(["--no-deps", "--force-reinstall", spec])
+
+        if source_key == "fork":
+            _run_pip_install(["--no-deps", "inflect", "pysbd"])
+
         chk = subprocess.run(
             [sys.executable, "-m", "pip", "check"],
             capture_output=True,
@@ -635,7 +665,11 @@ def _load_model(hf_repo: str, backend_type: str, engine_source: str = "pypi") ->
                     loaded = OmniVoice.from_pretrained(
                         hf_repo, device_map=device, dtype=dtype, attn_implementation="sdpa"
                     )
-                except Exception:
+                except Exception as sdpa_exc:
+                    logger.warning(
+                        "sdpa attention initialization failed (%s); falling back to eager",
+                        sdpa_exc,
+                    )
                     loaded = OmniVoice.from_pretrained(
                         hf_repo, device_map=device, dtype=dtype, attn_implementation="eager"
                     )
