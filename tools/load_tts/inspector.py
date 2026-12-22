@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -9,10 +10,29 @@ from urllib.parse import urlparse
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
+OMNIVOICE_FORK_COMMIT = "94c3710a13247cc9dd46df55dbfab6d4fc5237da"
+OMNIVOICE_ENGINE_SOURCES: Dict[str, str] = {
+    "pypi": "omnivoice",
+    "fork": f"omnivoice @ git+https://github.com/groxaxo/omnivoice-streaming@{OMNIVOICE_FORK_COMMIT}",
+}
+
+
+def resolve_omnivoice_engine(engine_source: Optional[str] = None) -> Tuple[str, str]:
+    """Return (source_key, pip_spec) for OMNIVOICE_ENGINE ('pypi' or 'fork')."""
+    raw = (engine_source or os.environ.get("OMNIVOICE_ENGINE", "pypi") or "pypi").strip().lower()
+    if raw not in OMNIVOICE_ENGINE_SOURCES:
+        raise ValueError(
+            f"Unsupported OMNIVOICE_ENGINE={raw!r}; expected one of: {', '.join(OMNIVOICE_ENGINE_SOURCES)}"
+        )
+    return raw, OMNIVOICE_ENGINE_SOURCES[raw]
+
+
 PYTORCH_MODELS: Dict[str, Dict[str, Any]] = {
     "omnivoice": {
         "hf_repo": "k2-fsa/OmniVoice",
         "pip_package": "omnivoice",
+        "pip_sources": OMNIVOICE_ENGINE_SOURCES,
+        "default_engine": "pypi",
         "backend": "omnivoice",
         "sample_rate": 24000,
     },

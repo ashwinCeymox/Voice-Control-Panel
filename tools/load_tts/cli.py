@@ -17,12 +17,14 @@ import urllib.error
 import urllib.request
 
 from tools.load_tts.inspector import (
+    OMNIVOICE_ENGINE_SOURCES,
     PYTORCH_MODELS,
     SIGNATURES,
     detect_backend,
     download_model,
     inspect_repo,
     parse_repo_id,
+    resolve_omnivoice_engine,
     resolve_pytorch_model,
 )
 
@@ -259,6 +261,16 @@ def cmd_start(args: argparse.Namespace) -> int:
     MODELS_ROOT.mkdir(parents=True, exist_ok=True)
     log_file = open(log_path, "ab")
     if backend == "pytorch":
+        requested_engine = getattr(args, "engine", None)
+        engine_source = (
+            requested_engine
+            or os.environ.get("OMNIVOICE_ENGINE")
+            or entry.get("engine_source")
+            or "pypi"
+        ).strip().lower()
+        if (entry.get("model_type") or "omnivoice") == "omnivoice":
+            engine_source, _ = resolve_omnivoice_engine(engine_source)
+            entry["engine_source"] = engine_source
         cmd = [
             sys.executable,
             "-m",
@@ -271,12 +283,14 @@ def cmd_start(args: argparse.Namespace) -> int:
             entry.get("model_type") or "omnivoice",
             "--pip-package",
             entry.get("pip_package") or "",
+            "--engine-source",
+            engine_source,
             "--sample-rate",
             str(entry.get("sample_rate") or 24000),
             "--port",
             str(port),
         ]
-        wait_s = 120.0
+        wait_s = 180.0
     else:
         cmd = [
             sys.executable,
@@ -452,6 +466,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("name", help="Model name in registry or HuggingFace repo (e.g. omnivoice, k2-fsa/OmniVoice)")
     p_start.add_argument("--port", type=int, help="Port to bind (default: auto 8890-8899)")
     p_start.add_argument("--backend", choices=["auto", "onnx", "pytorch"], default="auto", help="Backend override")
+    p_start.add_argument(
+        "--engine",
+        choices=list(OMNIVOICE_ENGINE_SOURCES.keys()),
+        default=None,
+        help="OmniVoice package source (pypi or fork; overrides OMNIVOICE_ENGINE)",
+    )
     p_start.set_defaults(func=cmd_start)
 
     p_stop = sub.add_parser("stop", help="Stop a running temporary TTS server")

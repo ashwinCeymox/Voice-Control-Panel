@@ -18,17 +18,21 @@ import importlib
 import inspect
 import io
 import logging
+import os
 import re
 import subprocess
 import sys
+import time
 from typing import Any, Dict, List, Optional
 import wave
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 import numpy as np
 from pydantic import BaseModel
 import uvicorn
+
+from tools.load_tts.inspector import OMNIVOICE_FORK_COMMIT, resolve_omnivoice_engine
 
 logger = logging.getLogger("load_tts.pytorch_server")
 
@@ -38,7 +42,10 @@ model: Any = None
 MODEL_NAME = ""
 HF_REPO = ""
 BACKEND_TYPE = ""
+ENGINE_SOURCE = "pypi"
+ATTN_IMPL = "default"
 SAMPLE_RATE = 24000
+_model_ready = False
 _max_concurrent: int = 1
 _gpu_semaphore: Optional[asyncio.Semaphore] = None
 _gpu_semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -283,15 +290,21 @@ def _synthesize_pcm(text: str, voice_id: str, language: Optional[str] = None) ->
 
 @app.get("/health")
 async def health():
-    return {
-        "status": "ok",
+    payload = {
+        "status": "ok" if _model_ready else "warming_up",
+        "ready": _model_ready,
         "model": MODEL_NAME,
         "hf_repo": HF_REPO,
         "type": BACKEND_TYPE,
         "backend": "pytorch",
+        "engine_source": ENGINE_SOURCE,
+        "attn_implementation": ATTN_IMPL,
         "sample_rate": SAMPLE_RATE,
         "temporary": True,
     }
+    if not _model_ready:
+        return JSONResponse(status_code=503, content=payload)
+    return payload
 
 
 @app.get("/v1/models")
@@ -360,7 +373,75 @@ async def openai_speech(request: OpenAITTSRequest):
     return Response(content=pcm_to_wav_bytes(pcm_bytes, SAMPLE_RATE), media_type="audio/wav")
 
 
-def _ensure_package(pip_package: str, import_name: str) -> None:
+def _detect_installed_omnivoice_source() -> Optional[str]:
+    """Detect whether PyPI or fork omnivoice is currently installed via fork-only symbol check."""
+    try:
+        importlib.import_module("omnivoice")
+    except ImportError:
+        return None
+    try:
+        ov_mod = importlib.import_module("omnivoice.models.omnivoice")
+        if hasattr(ov_mod, "_build_block_mask_document_ids"):
+            return "fork"
+    except Exception:
+        pass
+    return "pypi"
+
+
+def _clear_imported_module(prefix: str) -> None:
+    importlib.invalidate_caches()
+    for mod_name in list(sys.modules.keys()):
+        if mod_name == prefix or mod_name.startswith(f"{prefix}."):
+            sys.modules.pop(mod_name, None)
+
+
+def _run_pip_install_no_deps(spec: str) -> None:
+    cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "--no-deps",
+        "--force-reinstall",
+        "--break-system-packages",
+        spec,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 and "no such option: --break-system-packages" in (res.stderr or "").lower():
+        cmd.remove("--break-system-packages")
+        res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"pip install --no-deps failed for {spec!r}: {(res.stderr or res.stdout or '').strip()}"
+        )
+
+
+def _ensure_package(pip_package: str, import_name: str, engine_source: str = "pypi") -> None:
+    if import_name == "omnivoice":
+        source_key, spec = resolve_omnivoice_engine(engine_source)
+        installed = _detect_installed_omnivoice_source()
+        if installed == source_key:
+            logger.info("OmniVoice package already matches engine=%s", source_key)
+            return
+        logger.info(
+            "Switching OmniVoice package: installed=%r -> target=%r (%s)",
+            installed,
+            source_key,
+            spec,
+        )
+        _run_pip_install_no_deps(spec)
+        chk = subprocess.run(
+            [sys.executable, "-m", "pip", "check"],
+            capture_output=True,
+            text=True,
+        )
+        chk_out = ((chk.stdout or "") + "\n" + (chk.stderr or "")).strip()
+        logger.info("pip check (rc=%d): %s", chk.returncode, chk_out or "No broken requirements found.")
+        if chk.returncode != 0:
+            raise RuntimeError(f"pip check failed after installing OmniVoice ({source_key}): {chk_out}")
+        _clear_imported_module("omnivoice")
+        return
+
     if not pip_package:
         return
     try:
@@ -380,7 +461,16 @@ def _configure_cuda_inference() -> None:
     torch.backends.cudnn.benchmark = True
 
 
-def _load_model(hf_repo: str, backend_type: str) -> Any:
+def _read_attn_implementation(loaded_model: Any) -> str:
+    cfg = getattr(loaded_model, "config", None)
+    for attr in ("_attn_implementation", "attn_implementation"):
+        val = getattr(cfg, attr, None)
+        if val:
+            return str(val)
+    return "default"
+
+
+def _load_model(hf_repo: str, backend_type: str, engine_source: str = "pypi") -> Any:
     import torch
 
     if backend_type == "omnivoice":
@@ -393,10 +483,48 @@ def _load_model(hf_repo: str, backend_type: str) -> Any:
         else:
             device = "cpu"
             dtype = torch.float32
-        logger.info("Loading OmniVoice (%s) on %s (dtype=%s)...", hf_repo, device, dtype)
-        return OmniVoice.from_pretrained(hf_repo, device_map=device, dtype=dtype)
+
+        try:
+            loaded = OmniVoice.from_pretrained(hf_repo, device_map=device, dtype=dtype)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "flex" in msg or "attn" in msg:
+                logger.warning(
+                    "Default/flex_attention initialization failed (%s); falling back to sdpa/default attention",
+                    exc,
+                )
+                try:
+                    loaded = OmniVoice.from_pretrained(
+                        hf_repo, device_map=device, dtype=dtype, attn_implementation="sdpa"
+                    )
+                except Exception:
+                    loaded = OmniVoice.from_pretrained(
+                        hf_repo, device_map=device, dtype=dtype, attn_implementation="eager"
+                    )
+            else:
+                raise
+
+        global ATTN_IMPL
+        ATTN_IMPL = _read_attn_implementation(loaded)
+        commit_tag = f" @{OMNIVOICE_FORK_COMMIT[:7]}" if engine_source == "fork" else ""
+        logger.info(
+            "OmniVoice engine: %s%s (attn=%s, dtype=%s)",
+            engine_source,
+            commit_tag,
+            ATTN_IMPL,
+            str(dtype).replace("torch.", ""),
+        )
+        return loaded
 
     raise ValueError(f"Unsupported PyTorch TTS backend: {backend_type}")
+
+
+def _prewarm_model() -> None:
+    t0 = time.monotonic()
+    logger.info("Running startup prewarm synthesis...")
+    _ = _synthesize_pcm("Hello world.", "auto")
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    logger.info("Startup prewarm completed in %.1f ms", elapsed_ms)
 
 
 def main() -> int:
@@ -409,24 +537,32 @@ def main() -> int:
     parser.add_argument("--hf-repo", required=True)
     parser.add_argument("--backend", default="omnivoice")
     parser.add_argument("--pip-package", default="")
+    parser.add_argument("--engine-source", default=None)
     parser.add_argument("--sample-rate", type=int, default=24000)
     parser.add_argument("--max-concurrent", type=int, default=1)
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
 
-    global model, MODEL_NAME, HF_REPO, BACKEND_TYPE, SAMPLE_RATE, _max_concurrent, _gpu_semaphore, _gpu_semaphore_loop, DYNAMIC_VOICES, _VOICE_INSTRUCT_MAP
+    global model, MODEL_NAME, HF_REPO, BACKEND_TYPE, ENGINE_SOURCE, SAMPLE_RATE, _max_concurrent, _gpu_semaphore, _gpu_semaphore_loop, _model_ready, DYNAMIC_VOICES, _VOICE_INSTRUCT_MAP
     MODEL_NAME = args.model_name
     HF_REPO = args.hf_repo
     BACKEND_TYPE = args.backend
+    ENGINE_SOURCE, _ = resolve_omnivoice_engine(args.engine_source)
     SAMPLE_RATE = args.sample_rate
     _max_concurrent = max(1, args.max_concurrent)
     _gpu_semaphore = None
     _gpu_semaphore_loop = None
+    _model_ready = False
 
-    _ensure_package(args.pip_package, args.backend)
+    _ensure_package(args.pip_package, args.backend, engine_source=ENGINE_SOURCE)
     DYNAMIC_VOICES, _VOICE_INSTRUCT_MAP = build_omnivoice_voices()
     logger.info("Discovered %d dynamic OmniVoice voice options", len(DYNAMIC_VOICES))
-    model = _load_model(args.hf_repo, args.backend)
+    model = _load_model(args.hf_repo, args.backend, engine_source=ENGINE_SOURCE)
+    try:
+        _prewarm_model()
+    except Exception as exc:
+        logger.warning("Startup prewarm failed (%s); continuing to serve", exc)
+    _model_ready = True
     logger.info("PyTorch model loaded: %s (%s), sample_rate=%s", MODEL_NAME, BACKEND_TYPE, SAMPLE_RATE)
     uvicorn.run(app, host="0.0.0.0", port=args.port)
     return 0

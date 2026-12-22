@@ -99,3 +99,91 @@ async def test_server_endpoints(monkeypatch):
         assert r_pcm.status_code == 200
         assert r_pcm.headers["content-type"] == "audio/pcm"
         assert len(r_pcm.content) == 2205 * 2
+
+
+@pytest.mark.asyncio
+async def test_omnivoice_engine_switching_prewarm_and_health(monkeypatch):
+    import types
+    import sys
+    from tools.load_tts.inspector import OMNIVOICE_FORK_COMMIT, resolve_omnivoice_engine
+    from tools.load_tts.backends import pytorch_server as ps
+
+    # 1. Engine source resolution
+    monkeypatch.delenv("OMNIVOICE_ENGINE", raising=False)
+    assert resolve_omnivoice_engine() == ("pypi", "omnivoice")
+    monkeypatch.setenv("OMNIVOICE_ENGINE", "fork")
+    key, spec = resolve_omnivoice_engine()
+    assert key == "fork"
+    assert OMNIVOICE_FORK_COMMIT in spec
+
+    # 2. Symbol-based _detect_installed_omnivoice_source and _ensure_package switching
+    monkeypatch.setattr(ps, "_detect_installed_omnivoice_source", lambda: "pypi")
+    pip_calls = []
+
+    def fake_run(cmd, **kwargs):
+        pip_calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="No broken requirements found.", stderr="")
+
+    monkeypatch.setattr(ps.subprocess, "run", fake_run)
+    # Matching source skips pip
+    ps._ensure_package("omnivoice", "omnivoice", engine_source="pypi")
+    assert pip_calls == []
+
+    # Switching to fork invokes --no-deps --force-reinstall + pip check
+    ps._ensure_package("omnivoice", "omnivoice", engine_source="fork")
+    assert any("--no-deps" in c and "--force-reinstall" in c for c in pip_calls)
+    assert any(c[-2:] == ["pip", "check"] for c in pip_calls)
+
+    # 3. Flex-attention fallback in _load_model
+    calls = []
+
+    class FakeOmniVoice:
+        @staticmethod
+        def from_pretrained(repo, device_map=None, dtype=None, **kwargs):
+            calls.append(kwargs)
+            if "attn_implementation" not in kwargs:
+                raise RuntimeError("flex_attention unsupported on this GPU")
+            return SimpleNamespace(config=SimpleNamespace(_attn_implementation=kwargs["attn_implementation"]))
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = "float32"
+    fake_torch.float16 = "float16"
+    fake_torch.bfloat16 = "bfloat16"
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: False, is_bf16_supported=lambda: False)
+    fake_torch.backends = SimpleNamespace(
+        cuda=SimpleNamespace(matmul=SimpleNamespace(allow_tf32=False)),
+        cudnn=SimpleNamespace(allow_tf32=False, benchmark=False),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    fake_ov_mod = types.ModuleType("omnivoice")
+    fake_ov_mod.OmniVoice = FakeOmniVoice
+    monkeypatch.setitem(sys.modules, "omnivoice", fake_ov_mod)
+    ps._load_model("k2-fsa/OmniVoice", "omnivoice", engine_source="fork")
+    assert calls[0] == {}
+    assert calls[1] == {"attn_implementation": "sdpa"}
+    assert ps.ATTN_IMPL == "sdpa"
+
+    # 4. Prewarm and /health readiness
+    class FakeGen:
+        def generate(self, text, instruct=None, language=None):
+            return [np.zeros((1, 2400), dtype=np.float32)]
+
+    ps.model = FakeGen()
+    ps._model_ready = False
+    ps.ENGINE_SOURCE = "fork"
+
+    transport = ASGITransport(app=ps.app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        h_warm = await client.get("/health")
+        assert h_warm.status_code == 503
+        assert h_warm.json()["ready"] is False
+
+        ps._prewarm_model()
+        ps._model_ready = True
+
+        h_ok = await client.get("/health")
+        assert h_ok.status_code == 200
+        assert h_ok.json()["ready"] is True
+        assert h_ok.json()["engine_source"] == "fork"
+        assert h_ok.json()["attn_implementation"] == "sdpa"
