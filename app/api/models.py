@@ -87,34 +87,43 @@ async def list_models(
                         m["transports"] = meta.get("transports", ["batch_http", "ws_stream_native"])
                         m["kind"] = "streaming"
 
-        data = [
-            ModelInfo(
-                id=m["id"],
-                name=m.get("display_name") or m["id"],
-                display_name=m.get("display_name"),
-                owned_by=m.get("engine", "local"),
-                type=m.get("task"),
-                task=m.get("task"),
-                kind=m.get("kind"),
-                engine=m.get("engine"),
-                runtime=m.get("runtime"),
-                backend=m.get("backend") or m.get("runtime"),
-                available=m.get("available", True),
-                unavailable_reason=m.get("unavailable_reason"),
-                installed=m.get("installed", True),
-                install_status=m.get("install_status", "installed"),
-                size_mb=m.get("size_mb", 0),
-                streaming_mode=m.get("streaming_mode", "none"),
-                streaming_backend=m.get("streaming_backend"),
-                transports=m.get("transports", []),
-            )
-            for m in registered
-        ]
+        data = []
+        valid_models = []
+        for m in registered:
+            try:
+                info = ModelInfo(
+                    id=m["id"],
+                    name=m.get("display_name") or m["id"],
+                    display_name=m.get("display_name"),
+                    owned_by=m.get("engine", "local"),
+                    type=m.get("task"),
+                    task=m.get("task"),
+                    kind=m.get("kind"),
+                    engine=m.get("engine"),
+                    runtime=m.get("runtime"),
+                    backend=m.get("backend") or m.get("runtime"),
+                    available=m.get("available", True),
+                    unavailable_reason=m.get("unavailable_reason"),
+                    installed=m.get("installed", True),
+                    install_status=m.get("install_status", "installed"),
+                    size_mb=m.get("size_mb", 0),
+                    streaming_mode=m.get("streaming_mode", "none"),
+                    streaming_backend=m.get("streaming_backend"),
+                    transports=m.get("transports", []),
+                )
+                data.append(info)
+                valid_models.append(m)
+            except Exception as entry_err:
+                logger.warning(
+                    "Skipping malformed model entry '%s' in /v1/models: %s",
+                    m.get("id", "<unknown>"),
+                    entry_err,
+                )
 
         return {
             "object": "list",
             "data": data,
-            "models": registered,
+            "models": valid_models,
         }
     except Exception as e:
         logger.error("Error in /v1/models: %s", e)

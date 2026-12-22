@@ -573,6 +573,9 @@ class ModelRegistryService:
                             except OSError:
                                 continue
                         mid = f"loadtts:{name}"
+                        backend_type = str(entry.get("backend") or "").strip().lower()
+                        model_type = str(entry.get("model_type") or "unknown").strip().lower()
+                        runtime = "pytorch" if (backend_type == "pytorch" or model_type == "omnivoice") else "sherpa-onnx"
                         models.append({
                             "id": mid,
                             "display_name": f"{name} (load-tts)",
@@ -580,7 +583,7 @@ class ModelRegistryService:
                             "task": "tts",
                             "kind": None,
                             "engine": "load-tts",
-                            "runtime": "sherpa-onnx",
+                            "runtime": runtime,
                             "params": "unknown",
                             "languages": entry.get("languages", ["en"]),
                             "size_mb": entry.get("size_mb", 0),

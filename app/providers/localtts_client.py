@@ -59,75 +59,97 @@ class LocalTTSClient:
         )
         self.ws_base_url = (ws_base_url or settings.LOCAL_TTS_WS_BASE_URL).rstrip("/")
 
-    async def _resolve_voice(self, voice_id: str, model_id: Optional[str]) -> str:
-        """Validate voice_id for non-Kokoro engines and fall back to the engine's first voice if invalid."""
+    async def _fetch_engine_voices(self, model_id: str, engine_key: str) -> Optional[List[str]]:
+        """Fetch and cache the voice list for a non-Kokoro engine."""
+        url = f"{self.http_base_url}/v1/voices?model_id={model_id}"
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.get(url)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    raw_voices = (
+                        payload
+                        if isinstance(payload, list)
+                        else payload.get("voices", [])
+                    )
+                    parsed: List[str] = []
+                    for v in raw_voices:
+                        if isinstance(v, str) and v.strip():
+                            parsed.append(v.strip())
+                        elif isinstance(v, dict):
+                            vid = v.get("voice_id") or v.get("id")
+                            if vid:
+                                parsed.append(str(vid))
+                    _engine_voices_cache[engine_key] = (parsed, time.monotonic())
+                    return parsed
+        except Exception as exc:
+            logger.debug(
+                "Voice lookup failed for engine '%s' (%s)",
+                model_id,
+                exc,
+            )
+        return None
+
+    async def _resolve_voice(self, voice_id: str, model_id: Optional[str]) -> Tuple[str, Optional[str]]:
+        """Validate voice_id for non-Kokoro engines and fall back to the engine's first voice if invalid.
+
+        Returns (resolved_voice, fallback_voice_or_none).
+        """
         if not model_id:
-            return voice_id
+            return voice_id, None
         engine_key = model_id.strip().lower()
         if engine_key in ("kokoro", "kokoro-82m", "default") or engine_key.startswith("loadtts:"):
-            return voice_id
+            return voice_id, None
 
         now = time.monotonic()
         cached = _engine_voices_cache.get(engine_key)
         voices: Optional[List[str]] = None
+        used_cache = False
         if cached is not None and (now - cached[1]) < _ENGINE_VOICES_TTL_S:
             voices = cached[0]
+            used_cache = True
         else:
             async with _get_engine_voices_lock():
                 now = time.monotonic()
                 cached = _engine_voices_cache.get(engine_key)
                 if cached is not None and (now - cached[1]) < _ENGINE_VOICES_TTL_S:
                     voices = cached[0]
+                    used_cache = True
                 else:
-                    url = f"{self.http_base_url}/v1/voices?model_id={model_id}"
-                    try:
-                        async with httpx.AsyncClient(timeout=3.0) as client:
-                            resp = await client.get(url)
-                            if resp.status_code == 200:
-                                payload = resp.json()
-                                raw_voices = (
-                                    payload
-                                    if isinstance(payload, list)
-                                    else payload.get("voices", [])
-                                )
-                                parsed: List[str] = []
-                                for v in raw_voices:
-                                    if isinstance(v, str) and v.strip():
-                                        parsed.append(v.strip())
-                                    elif isinstance(v, dict):
-                                        vid = v.get("voice_id") or v.get("id")
-                                        if vid:
-                                            parsed.append(str(vid))
-                                voices = parsed
-                                _engine_voices_cache[engine_key] = (voices, time.monotonic())
-                    except Exception as exc:
-                        logger.debug(
-                            "Voice lookup failed for engine '%s' (%s); passing through '%s'",
-                            model_id,
-                            exc,
-                            voice_id,
-                        )
-                        return voice_id
+                    voices = await self._fetch_engine_voices(model_id, engine_key)
+                    if voices is None:
+                        return voice_id, None
 
         if voices is None:
-            return voice_id
+            return voice_id, None
+        if voice_id in voices:
+            return voice_id, None
+
+        # On cache hit miss, bypass TTL once and refresh before deciding it's unknown
+        if used_cache:
+            async with _get_engine_voices_lock():
+                refreshed = await self._fetch_engine_voices(model_id, engine_key)
+                if refreshed is not None:
+                    voices = refreshed
+            if voice_id in voices:
+                return voice_id, None
+
         if not voices:
             logger.warning(
-                "Voice '%s' not available for engine '%s', using 'default'",
+                "Voice '%s' not available for engine '%s', using fallback 'default'",
                 voice_id,
                 model_id,
             )
-            return "default"
-        if voice_id in voices:
-            return voice_id
+            return "default", "default"
+
         fallback_voice = voices[0]
         logger.warning(
-            "Voice '%s' not available for engine '%s', using '%s'",
+            "Voice '%s' not available for engine '%s', using fallback '%s'",
             voice_id,
             model_id,
             fallback_voice,
         )
-        return fallback_voice
+        return fallback_voice, fallback_voice
 
     async def synthesize_http(
         self,
@@ -140,6 +162,28 @@ class LocalTTSClient:
         _gate_already_held: bool = False,
     ) -> bytes:
         """One-shot HTTP speech synthesis returning raw PCM (24kHz, 16-bit signed mono)."""
+        pcm_bytes, _ = await self.synthesize_http_with_meta(
+            text=text,
+            voice_id=voice_id,
+            model_id=model_id,
+            speed=speed,
+            language=language,
+            deterministic=deterministic,
+            _gate_already_held=_gate_already_held,
+        )
+        return pcm_bytes
+
+    async def synthesize_http_with_meta(
+        self,
+        text: str,
+        voice_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+        speed: float = 1.0,
+        language: Optional[str] = None,
+        deterministic: bool = False,
+        _gate_already_held: bool = False,
+    ) -> Tuple[bytes, Optional[str]]:
+        """One-shot HTTP speech synthesis returning (raw_pcm, fallback_voice_or_none)."""
         if _gate_already_held:
             return await self._do_synthesize_http(
                 text=text,
@@ -169,13 +213,13 @@ class LocalTTSClient:
         speed: float = 1.0,
         language: Optional[str] = None,
         deterministic: bool = False,
-    ) -> bytes:
+    ) -> Tuple[bytes, Optional[str]]:
         target_voice = voice_id or settings.LOCAL_TTS_VOICE_ID
         target_model = model_id or settings.LOCAL_TTS_MODEL
 
         # Route load-tts models to their own port (OpenAI-compatible API)
         if target_model and target_model.lower().startswith("loadtts:"):
-            return await self._synthesize_loadtts(
+            pcm = await self._synthesize_loadtts(
                 text=text,
                 model_id=target_model,
                 voice_id=target_voice,
@@ -183,8 +227,9 @@ class LocalTTSClient:
                 language=language,
                 deterministic=deterministic,
             )
+            return pcm, None
 
-        target_voice = await self._resolve_voice(target_voice, target_model)
+        target_voice, fallback_voice = await self._resolve_voice(target_voice, target_model)
 
         url = f"{self.http_base_url}/v1/text-to-speech/{target_voice}/stream"
 
@@ -202,7 +247,7 @@ class LocalTTSClient:
             async with httpx.AsyncClient(timeout=timeout_cfg) as client:
                 resp = await client.post(url, json=payload)
                 if resp.status_code == 200:
-                    return resp.content
+                    return resp.content, fallback_voice
                 elif resp.status_code == 404:
                     # Fallback for OpenAI-compatible Kokoro server (e.g. Kokoro-FastAPI / kokoro-onnx on Linux)
                     openai_url = f"{self.http_base_url}/v1/audio/speech"
@@ -215,7 +260,7 @@ class LocalTTSClient:
                     }
                     oa_resp = await client.post(openai_url, json=openai_payload)
                     if oa_resp.status_code == 200:
-                        return oa_resp.content
+                        return oa_resp.content, fallback_voice
                     logger.error(
                         "local-tts OpenAI fallback error %d: %s",
                         oa_resp.status_code,
@@ -342,7 +387,14 @@ class LocalTTSClient:
         """Upstream WebSocket speech synthesis streaming raw PCM chunks with HTTP fallback."""
         target_voice = voice_id or settings.LOCAL_TTS_VOICE_ID
         target_model = model_id or settings.LOCAL_TTS_MODEL
-        target_voice = await self._resolve_voice(target_voice, target_model)
+        target_voice, fallback_voice = await self._resolve_voice(target_voice, target_model)
+        if fallback_voice:
+            logger.warning(
+                "WS TTS voice fallback active: requested='%s' substituted='%s' engine='%s'",
+                voice_id or settings.LOCAL_TTS_VOICE_ID,
+                fallback_voice,
+                target_model,
+            )
         gate = await get_tts_gate(target_model)
         async with gate:
             ws_url = f"{self.ws_base_url}/v1/text-to-speech/{target_voice}/stream-input?model_id={target_model}"

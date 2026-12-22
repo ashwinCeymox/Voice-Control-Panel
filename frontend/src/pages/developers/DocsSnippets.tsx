@@ -60,8 +60,10 @@ export const DocsSnippets: React.FC = () => {
   const [apiKey, setApiKey] = useState<string>('va_live_your_api_key_here');
 
   const [models, setModels] = useState<InstalledModel[]>([]);
+  const [modelsError, setModelsError] = useState<string | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>('llama-3.2-1b-instruct');
   const [voices, setVoices] = useState<VoiceItem[]>([]);
+  const [voicesError, setVoicesError] = useState<string | null>(null);
   const [selectedVoice, setSelectedVoice] = useState<string>('af_bella');
 
   const [copied, setCopied] = useState<boolean>(false);
@@ -130,6 +132,7 @@ export const DocsSnippets: React.FC = () => {
       query = '?task=tts&available=true';
     }
 
+    setModelsError(null);
     fetchAdminJson<any>(`/v1/models${query}`)
       .then((data) => {
         const rawList = data.models || (Array.isArray(data) ? data : []);
@@ -148,15 +151,25 @@ export const DocsSnippets: React.FC = () => {
           setSelectedModel('');
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        setModels([]);
+        setSelectedModel('');
+        setModelsError(`Couldn't load models (${err?.message || 'request failed'})`);
+      });
   }, [endpoint]);
 
   // Load voices for chosen TTS engine or Voices tab
   useEffect(() => {
     if (endpoint !== 'tts_stream' && endpoint !== 'voices_kokoro') return;
+    setVoicesError(null);
     const engineQuery = selectedModel ? `?model_id=${encodeURIComponent(selectedModel)}` : '';
     fetch(`/v1/voices${engineQuery}`, { headers: getAdminHeaders() })
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) {
+          throw new Error(`HTTP ${r.status}`);
+        }
+        return r.json();
+      })
       .then((data) => {
         const raw = data.voices || [];
         const vList: VoiceItem[] =
@@ -178,8 +191,9 @@ export const DocsSnippets: React.FC = () => {
           }
         }
       })
-      .catch(() => {
+      .catch((err) => {
         setVoices(FALLBACK_VOICES);
+        setVoicesError(`Couldn't load voices (${err?.message || 'request failed'}) — showing fallback`);
       });
   }, [endpoint, selectedModel]);
 
@@ -801,6 +815,9 @@ console.log(await res.json());`;
                   ))
                 )}
               </select>
+              {modelsError && (
+                <span className="text-rose-400 text-[11px]">{modelsError}</span>
+              )}
             </div>
           )}
 
@@ -892,6 +909,9 @@ console.log(await res.json());`;
                     </option>
                   ))}
                 </select>
+                {voicesError && (
+                  <span className="text-amber-400 text-[11px]">{voicesError}</span>
+                )}
               </div>
             </>
           )}
@@ -930,6 +950,9 @@ console.log(await res.json());`;
                   </option>
                 ))}
               </select>
+              {voicesError && (
+                <span className="text-amber-400 text-[11px]">{voicesError}</span>
+              )}
             </div>
           )}
 

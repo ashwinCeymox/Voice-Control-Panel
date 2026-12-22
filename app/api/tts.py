@@ -88,7 +88,7 @@ async def text_to_speech_stream(
             key_id=key.id, backend="tts", max_concurrent=key.max_concurrent
         ) as lease:
             try:
-                pcm_bytes = await tts_client.synthesize_http(
+                pcm_bytes, fallback_voice = await tts_client.synthesize_http_with_meta(
                     text=request.text,
                     voice_id=target_voice,
                     model_id=target_engine,
@@ -102,6 +102,8 @@ async def text_to_speech_stream(
                     "x-audio-format": "s16le",
                     "x-audio-channels": "1",
                 }
+                if fallback_voice:
+                    headers["x-voice-fallback"] = fallback_voice
                 return Response(
                     content=pcm_bytes, media_type="audio/pcm", headers=headers
                 )
@@ -244,7 +246,7 @@ async def preview_voice(
     )
     sample_text = "Hello! This is a preview of my synthetic voice."
     try:
-        pcm_bytes = await tts_client.synthesize_http(
+        pcm_bytes, fallback_voice = await tts_client.synthesize_http_with_meta(
             text=sample_text,
             voice_id=id,
             model_id=target_engine,
@@ -255,6 +257,8 @@ async def preview_voice(
             "x-audio-format": "s16le",
             "x-audio-channels": "1",
         }
+        if fallback_voice:
+            headers["x-voice-fallback"] = fallback_voice
         return Response(content=pcm_bytes, media_type="audio/pcm", headers=headers)
     except Exception as e:
         from app.core.errors import AppError, ProviderUnavailableError
