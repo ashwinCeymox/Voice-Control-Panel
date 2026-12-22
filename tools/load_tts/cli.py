@@ -27,6 +27,14 @@ from tools.load_tts.inspector import (
     resolve_omnivoice_engine,
     resolve_pytorch_model,
 )
+from tools.load_tts.voice_bank import (
+    AUDITION_DIR_NAME,
+    VOICES_ROOT,
+    get_profile_dir,
+    list_bank_profiles,
+    resample_wav_to_24k_mono,
+    validate_profile_id,
+)
 
 MODELS_ROOT = Path("models/tts")
 REGISTRY_PATH = MODELS_ROOT / "registry.json"
@@ -434,6 +442,183 @@ def cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_running_omnivoice_port() -> Optional[int]:
+    registry = _load_registry()
+    for name, entry in registry.items():
+        mtype = str(entry.get("model_type") or "").lower()
+        repo = str(entry.get("hf_repo") or entry.get("repo_id") or "").lower()
+        if mtype == "omnivoice" or "omnivoice" in name.lower() or "omnivoice" in repo:
+            if entry.get("status") == "running" and _is_pid_alive(entry.get("pid")) and entry.get("port"):
+                return int(entry["port"])
+    return None
+
+
+def _warn_duration_if_needed(duration_s: float) -> None:
+    if duration_s < 3.0 or duration_s > 15.0:
+        print(
+            f"WARNING: Reference audio duration is {duration_s:.2f}s "
+            "(recommended 5-10s; outside 3-15s bounds)."
+        )
+
+
+def cmd_voice_audition(args: argparse.Namespace) -> int:
+    try:
+        pid = validate_profile_id(args.profile_id)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+
+    port = _find_running_omnivoice_port()
+    if port is None:
+        print(
+            "ERROR: OmniVoice server is not running.\n"
+            "Start it first with:\n"
+            "  python -m tools.load_tts start OmniVoice"
+        )
+        return 1
+
+    aud_dir = VOICES_ROOT / AUDITION_DIR_NAME / pid
+    aud_dir.mkdir(parents=True, exist_ok=True)
+    voice_arg = f"custom:{args.instruct}"
+    url = f"http://127.0.0.1:{port}/v1/audio/speech"
+
+    for idx in range(1, int(args.candidates) + 1):
+        body = json.dumps(
+            {
+                "input": args.text,
+                "voice": voice_arg,
+                "language": args.language,
+                "response_format": "wav",
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=180.0) as resp:
+            wav_bytes = resp.read()
+        out_path = aud_dir / f"cand_{idx}.wav"
+        out_path.write_bytes(wav_bytes)
+        print(f"Saved candidate {idx}/{args.candidates}: {out_path}")
+
+    meta = {
+        "profile_id": pid,
+        "instruct": args.instruct,
+        "text": args.text,
+        "language": args.language or "",
+        "candidates": int(args.candidates),
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    (aud_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print(f"\nListen to candidates in {aud_dir}, then save one with:")
+    print(f"  python -m tools.load_tts voice save {pid} --pick 1 --language <lang> --gender <gender>")
+    return 0
+
+
+def cmd_voice_save(args: argparse.Namespace) -> int:
+    try:
+        pid = validate_profile_id(args.profile_id)
+        prof_dir = get_profile_dir(pid)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+
+    aud_dir = VOICES_ROOT / AUDITION_DIR_NAME / pid
+    cand_wav = aud_dir / f"cand_{int(args.pick)}.wav"
+    if not cand_wav.is_file():
+        print(f"ERROR: Candidate file not found: {cand_wav}")
+        return 1
+
+    aud_meta: Dict[str, Any] = {}
+    if (aud_dir / "meta.json").is_file():
+        aud_meta = json.loads((aud_dir / "meta.json").read_text(encoding="utf-8"))
+
+    ref_text = (args.text or aud_meta.get("text") or "").strip()
+    if not ref_text:
+        print("ERROR: Reference transcript missing; pass --text '...'")
+        return 1
+
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    duration_s = resample_wav_to_24k_mono(cand_wav, prof_dir / "ref.wav")
+    _warn_duration_if_needed(duration_s)
+    (prof_dir / "ref.txt").write_text(ref_text + "\n", encoding="utf-8")
+    meta = {
+        "name": args.name or pid.replace("_", " ").replace("-", " ").title(),
+        "language": args.language,
+        "gender": args.gender,
+        "source": "designed",
+        "instruct": aud_meta.get("instruct", ""),
+        "duration_s": round(duration_s, 2),
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    (prof_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print(f"Saved voice profile 'profile:{pid}' ({duration_s:.2f}s, 24kHz mono) to {prof_dir}")
+    print("Note: A profile for a given language (e.g. Malayalam) should use a reference in that same language; cloning works across languages, but the reference's accent carries over.")
+    return 0
+
+
+def cmd_voice_import(args: argparse.Namespace) -> int:
+    try:
+        pid = validate_profile_id(args.profile_id)
+        prof_dir = get_profile_dir(pid)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+
+    src_wav = Path(args.wav)
+    if not src_wav.is_file():
+        print(f"ERROR: Source WAV not found: {src_wav}")
+        return 1
+    ref_text = (args.text or "").strip()
+    if not ref_text:
+        print("ERROR: --text (exact transcript of the reference WAV) is required.")
+        return 1
+
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    duration_s = resample_wav_to_24k_mono(src_wav, prof_dir / "ref.wav")
+    _warn_duration_if_needed(duration_s)
+    (prof_dir / "ref.txt").write_text(ref_text + "\n", encoding="utf-8")
+    meta = {
+        "name": args.name or pid.replace("_", " ").replace("-", " ").title(),
+        "language": args.language,
+        "gender": args.gender,
+        "source": "recorded",
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    (prof_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print(f"Imported voice profile 'profile:{pid}' ({duration_s:.2f}s, 24kHz mono) to {prof_dir}")
+    print("Note: A profile for a given language (e.g. Malayalam) should use a reference in that same language; cloning works across languages, but the reference's accent carries over.")
+    return 0
+
+
+def cmd_voice_list(_args: argparse.Namespace) -> int:
+    profiles = list_bank_profiles()
+    if not profiles:
+        print("No voice profiles saved in models/tts/voices/.")
+        return 0
+    print(f"{'VOICE ID':<28} {'NAME':<22} {'LANG':<10} {'GENDER':<8} {'SOURCE'}")
+    for p in profiles:
+        print(f"{p['voice_id']:<28} {p['name']:<22} {p['language']:<10} {p['gender']:<8} {p['source']}")
+    return 0
+
+
+def cmd_voice_remove(args: argparse.Namespace) -> int:
+    try:
+        pid = validate_profile_id(args.profile_id)
+        prof_dir = get_profile_dir(pid)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    if not prof_dir.exists():
+        print(f"ERROR: Voice profile {pid!r} not found.")
+        return 1
+    shutil.rmtree(prof_dir)
+    print(f"Removed voice profile 'profile:{pid}'")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "Usage:\n"
@@ -486,6 +671,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_info = sub.add_parser("info", help="Show detailed model info")
     p_info.add_argument("name", help="Model name in registry")
     p_info.set_defaults(func=cmd_info)
+
+    p_voice = sub.add_parser("voice", help="Manage OmniVoice speaker profiles (audition, save, import, list, remove)")
+    vsub = p_voice.add_subparsers(dest="voice_command", required=True)
+
+    p_va = vsub.add_parser("audition", help="Generate candidate voices from an instruct description")
+    p_va.add_argument("profile_id", help="Profile ID (lowercase letters, digits, '-', '_')")
+    p_va.add_argument("--instruct", required=True, help="Voice design instruct (e.g. 'female, middle-aged, indian accent')")
+    p_va.add_argument("--text", required=True, help="Sample sentence (ideally in profile's main language)")
+    p_va.add_argument("--candidates", type=int, default=4, help="Number of candidates to generate")
+    p_va.add_argument("--language", default=None, help="Optional language code for audition")
+    p_va.set_defaults(func=cmd_voice_audition)
+
+    p_vs = vsub.add_parser("save", help="Lock in an auditioned candidate as a voice profile")
+    p_vs.add_argument("profile_id", help="Profile ID")
+    p_vs.add_argument("--pick", type=int, required=True, help="Candidate index (1..N)")
+    p_vs.add_argument("--language", required=True, help="Primary language code (e.g. ml, en)")
+    p_vs.add_argument("--gender", default="unknown", help="Gender label (female/male/unknown)")
+    p_vs.add_argument("--name", default=None, help="Display name")
+    p_vs.add_argument("--text", default=None, help="Override reference transcript")
+    p_vs.set_defaults(func=cmd_voice_save)
+
+    p_vi = vsub.add_parser("import", help="Import a recorded WAV (with speaker consent) as a voice profile")
+    p_vi.add_argument("profile_id", help="Profile ID")
+    p_vi.add_argument("--wav", required=True, help="Path to source WAV file")
+    p_vi.add_argument("--text", required=True, help="Exact transcript of the WAV file")
+    p_vi.add_argument("--language", required=True, help="Primary language code (e.g. ml, en)")
+    p_vi.add_argument("--gender", default="unknown", help="Gender label (female/male/unknown)")
+    p_vi.add_argument("--name", default=None, help="Display name")
+    p_vi.set_defaults(func=cmd_voice_import)
+
+    p_vl = vsub.add_parser("list", help="List saved voice profiles")
+    p_vl.set_defaults(func=cmd_voice_list)
+
+    p_vr = vsub.add_parser("remove", help="Remove a saved voice profile")
+    p_vr.add_argument("profile_id", help="Profile ID")
+    p_vr.set_defaults(func=cmd_voice_remove)
 
     return parser
 

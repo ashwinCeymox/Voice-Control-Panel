@@ -136,18 +136,29 @@ class LocalTTSClient:
         model_id: Optional[str] = None,
         speed: float = 1.0,
         language: Optional[str] = None,
+        deterministic: bool = False,
         _gate_already_held: bool = False,
     ) -> bytes:
         """One-shot HTTP speech synthesis returning raw PCM (24kHz, 16-bit signed mono)."""
         if _gate_already_held:
             return await self._do_synthesize_http(
-                text=text, voice_id=voice_id, model_id=model_id, speed=speed, language=language
+                text=text,
+                voice_id=voice_id,
+                model_id=model_id,
+                speed=speed,
+                language=language,
+                deterministic=deterministic,
             )
         target_model = model_id or settings.LOCAL_TTS_MODEL
         gate = await get_tts_gate(target_model)
         async with gate:
             return await self._do_synthesize_http(
-                text=text, voice_id=voice_id, model_id=model_id, speed=speed, language=language
+                text=text,
+                voice_id=voice_id,
+                model_id=model_id,
+                speed=speed,
+                language=language,
+                deterministic=deterministic,
             )
 
     async def _do_synthesize_http(
@@ -157,6 +168,7 @@ class LocalTTSClient:
         model_id: Optional[str] = None,
         speed: float = 1.0,
         language: Optional[str] = None,
+        deterministic: bool = False,
     ) -> bytes:
         target_voice = voice_id or settings.LOCAL_TTS_VOICE_ID
         target_model = model_id or settings.LOCAL_TTS_MODEL
@@ -164,7 +176,12 @@ class LocalTTSClient:
         # Route load-tts models to their own port (OpenAI-compatible API)
         if target_model and target_model.lower().startswith("loadtts:"):
             return await self._synthesize_loadtts(
-                text=text, model_id=target_model, voice_id=target_voice, speed=speed, language=language
+                text=text,
+                model_id=target_model,
+                voice_id=target_voice,
+                speed=speed,
+                language=language,
+                deterministic=deterministic,
             )
 
         target_voice = await self._resolve_voice(target_voice, target_model)
@@ -229,6 +246,7 @@ class LocalTTSClient:
         voice_id: str = "default",
         speed: float = 1.0,
         language: Optional[str] = None,
+        deterministic: bool = False,
     ) -> bytes:
         """Synthesize via a load-tts model running on its own port."""
         import json as _json
@@ -259,6 +277,8 @@ class LocalTTSClient:
         }
         if language and language.strip():
             payload["language"] = language.strip()
+        if deterministic:
+            payload["deterministic"] = True
 
         try:
             timeout_cfg = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
@@ -301,7 +321,9 @@ class LocalTTSClient:
                         Voice(
                             voice_id=v.get("id", v.get("voice_id", "default")),
                             name=v.get("name", "Default"),
-                            category="premade",
+                            category=v.get("category", "premade"),
+                            gender=v.get("gender"),
+                            language=v.get("language"),
                             settings=VoiceSettings(speed=1.0),
                         )
                         for v in voices_data

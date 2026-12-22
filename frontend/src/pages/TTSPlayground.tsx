@@ -445,6 +445,11 @@ export const TTSPlayground: React.FC = () => {
                     >
                       <div className="flex items-center gap-2 truncate">
                         <span className="font-semibold truncate">{v.name}</span>
+                        {(v.category === 'profile' || v.voice_id.startsWith('profile:')) && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                            Profile
+                          </span>
+                        )}
                         {getGenderBadge(v.gender)}
                       </div>
                       <button

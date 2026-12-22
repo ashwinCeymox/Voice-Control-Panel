@@ -1083,7 +1083,7 @@ export const AgentsPage: React.FC = () => {
                       {voices.length > 0 ? (
                         voices.map((v) => (
                           <option key={v.voice_id} value={v.voice_id}>
-                            {v.name} ({v.gender || 'neutral'})
+                            {(v.category === 'profile' || v.voice_id.startsWith('profile:')) ? '[Profile] ' : ''}{v.name} ({v.gender || 'neutral'})
                           </option>
                         ))
                       ) : (

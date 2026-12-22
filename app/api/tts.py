@@ -76,6 +76,7 @@ async def text_to_speech_stream(
 
     start_t = time.time()
     speed = request.voice_settings.speed if request.voice_settings else 1.0
+    deterministic = bool(request.voice_settings.deterministic) if request.voice_settings else False
     status_code = 200
     pcm_bytes = b""
     finish_reason = "stop"
@@ -93,6 +94,7 @@ async def text_to_speech_stream(
                     model_id=target_engine,
                     speed=speed,
                     language=request.language,
+                    deterministic=deterministic,
                 )
                 headers = {
                     "Content-Type": "audio/pcm;rate=24000;encoding=signed-int;bits=16",
@@ -187,7 +189,10 @@ async def get_voices(
         override = _VOICE_OVERRIDES.get(vid, {})
 
         gender = override.get(
-            "gender", v.category if v.category in ("female", "male") else meta["gender"]
+            "gender",
+            v.gender
+            if (getattr(v, "gender", None) and v.gender != "unknown")
+            else (v.category if v.category in ("female", "male") else meta["gender"]),
         )
         name = override.get(
             "name", v.name if v.name != "Unknown" else meta["inferred_name"]
@@ -198,8 +203,9 @@ async def get_voices(
             {
                 "voice_id": vid,
                 "name": name,
+                "category": v.category,
                 "gender": gender,
-                "language": meta["language"],
+                "language": getattr(v, "language", None) or meta["language"],
                 "engine": target_engine,
                 "backend": target_engine,
                 "sample_rate": 24000,

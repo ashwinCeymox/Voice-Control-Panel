@@ -14,16 +14,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import OrderedDict
 import importlib
 import inspect
 import io
 import logging
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import wave
 
 from fastapi import FastAPI, HTTPException, Query
@@ -33,6 +36,12 @@ from pydantic import BaseModel
 import uvicorn
 
 from tools.load_tts.inspector import OMNIVOICE_FORK_COMMIT, resolve_omnivoice_engine
+from tools.load_tts.voice_bank import (
+    VOICES_ROOT,
+    get_profile_dir,
+    list_bank_profiles,
+    validate_profile_id,
+)
 
 logger = logging.getLogger("load_tts.pytorch_server")
 
@@ -168,12 +177,14 @@ _VOICE_INSTRUCT_MAP: Dict[str, str] = {}
 
 class VoiceSettings(BaseModel):
     speed: float = 1.0
+    deterministic: bool = False
 
 
 class StreamTTSRequest(BaseModel):
     text: str
     model_id: str = ""
     language: Optional[str] = None
+    deterministic: Optional[bool] = None
     voice_settings: Optional[VoiceSettings] = None
 
 
@@ -185,13 +196,79 @@ class OpenAITTSRequest(BaseModel):
     voice: str = ""
     voice_id: str = ""
     language: Optional[str] = None
+    deterministic: Optional[bool] = None
     response_format: str = "wav"
     speed: float = 1.0
     voice_settings: Optional[VoiceSettings] = None
 
 
-def resolve_omnivoice_mode(voice_id: str) -> Dict[str, str]:
-    """Map a voice_id string to OmniVoice generation mode and instruct text."""
+_PROMPT_CACHE_MAX = 32
+_prompt_cache: "OrderedDict[Tuple[str, int], Any]" = OrderedDict()
+_prompt_cache_lock = threading.Lock()
+
+
+def _get_or_build_clone_prompt(
+    profile_id: str,
+    voices_root: Optional[Path] = None,
+) -> Tuple[Any, Path, str]:
+    """Return (cached_prompt_or_None, ref_wav_path, ref_text) using a bounded 32-entry LRU."""
+    profile_dir = get_profile_dir(profile_id, voices_root=voices_root or VOICES_ROOT)
+    ref_wav = profile_dir / "ref.wav"
+    ref_txt = profile_dir / "ref.txt"
+    if not ref_wav.is_file() or not ref_txt.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Voice profile {profile_id!r} is missing ref.wav or ref.txt",
+        )
+    ref_text = ref_txt.read_text(encoding="utf-8").strip()
+    if not ref_text:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Voice profile {profile_id!r} has an empty ref.txt",
+        )
+
+    mtime_ns = ref_wav.stat().st_mtime_ns
+    cache_key = (profile_id, mtime_ns)
+    with _prompt_cache_lock:
+        if cache_key in _prompt_cache:
+            _prompt_cache.move_to_end(cache_key)
+            return _prompt_cache[cache_key], ref_wav, ref_text
+
+    prompt: Any = None
+    create_fn = getattr(model, "create_voice_clone_prompt", None)
+    if callable(create_fn):
+        try:
+            sig = inspect.signature(create_fn).parameters
+            kwargs: Dict[str, Any] = {}
+            if "ref_audio" in sig:
+                kwargs["ref_audio"] = str(ref_wav)
+            elif "reference_audio" in sig:
+                kwargs["reference_audio"] = str(ref_wav)
+            else:
+                kwargs["ref_audio"] = str(ref_wav)
+            if "ref_text" in sig:
+                kwargs["ref_text"] = ref_text
+            elif "reference_text" in sig:
+                kwargs["reference_text"] = ref_text
+            else:
+                kwargs["ref_text"] = ref_text
+            prompt = create_fn(**kwargs)
+        except Exception as exc:
+            logger.warning("create_voice_clone_prompt failed for %s (%s); passing ref_audio directly", profile_id, exc)
+            prompt = None
+
+    if prompt is not None:
+        with _prompt_cache_lock:
+            _prompt_cache[cache_key] = prompt
+            _prompt_cache.move_to_end(cache_key)
+            while len(_prompt_cache) > _PROMPT_CACHE_MAX:
+                _prompt_cache.popitem(last=False)
+
+    return prompt, ref_wav, ref_text
+
+
+def resolve_omnivoice_mode(voice_id: str, voices_root: Optional[Path] = None) -> Dict[str, str]:
+    """Map a voice_id string to OmniVoice generation mode, profile_id, or instruct text."""
     vid = (voice_id or "auto").strip()
     lower = vid.lower()
     if lower in ("", "auto", "default"):
@@ -201,6 +278,16 @@ def resolve_omnivoice_mode(voice_id: str) -> Dict[str, str]:
             status_code=400,
             detail="Voice cloning ('clone') requires ref_audio upload, which is not yet supported.",
         )
+    if lower.startswith("profile:"):
+        raw_pid = vid.split(":", 1)[1].strip()
+        try:
+            pid = validate_profile_id(raw_pid)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        pdir = get_profile_dir(pid, voices_root=voices_root or VOICES_ROOT)
+        if not (pdir / "ref.wav").is_file() or not (pdir / "ref.txt").is_file():
+            raise HTTPException(status_code=404, detail=f"Voice profile {pid!r} not found")
+        return {"mode": "profile", "profile_id": pid}
     if lower.startswith("custom:"):
         instruct = vid[len("custom:") :].strip()
         if not instruct:
@@ -214,7 +301,7 @@ def resolve_omnivoice_mode(voice_id: str) -> Dict[str, str]:
     available = ", ".join(v["voice_id"] for v in DYNAMIC_VOICES)
     raise HTTPException(
         status_code=400,
-        detail=f"Unknown voice_id {voice_id!r}. Available voices: {available} (or 'custom:<instruct>').",
+        detail=f"Unknown voice_id {voice_id!r}. Available voices: {available} (or 'profile:<id>', 'custom:<instruct>').",
     )
 
 
@@ -245,7 +332,12 @@ def pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
     return buf.read()
 
 
-def _synthesize_pcm(text: str, voice_id: str, language: Optional[str] = None) -> bytes:
+def _synthesize_pcm(
+    text: str,
+    voice_id: str,
+    language: Optional[str] = None,
+    deterministic: bool = False,
+) -> bytes:
     if not text or not text.strip():
         raise HTTPException(status_code=400, detail="text/input is empty")
     if model is None:
@@ -257,28 +349,56 @@ def _synthesize_pcm(text: str, voice_id: str, language: Optional[str] = None) ->
         clean_lang = ""
 
     logger.info(
-        "Synthesizing with %s (mode=%s, voice_id=%r, language=%r, chars=%d)",
+        "Synthesizing with %s (mode=%s, voice_id=%r, language=%r, deterministic=%s, chars=%d)",
         MODEL_NAME,
         mode_cfg["mode"],
         voice_id,
         clean_lang or None,
+        deterministic,
         len(text),
     )
     try:
         gen_kwargs: Dict[str, Any] = {"text": text}
         if mode_cfg["mode"] == "design":
             gen_kwargs["instruct"] = mode_cfg["instruct"]
+        elif mode_cfg["mode"] == "profile":
+            prompt, ref_wav, ref_text = _get_or_build_clone_prompt(mode_cfg["profile_id"])
+            if prompt is not None:
+                gen_kwargs["voice_clone_prompt"] = prompt
+            else:
+                gen_kwargs["ref_audio"] = str(ref_wav)
+                gen_kwargs["ref_text"] = ref_text
+
+        try:
+            params = inspect.signature(model.generate).parameters
+        except (TypeError, ValueError):
+            params = {}
+
         if clean_lang:
-            try:
-                params = inspect.signature(model.generate).parameters
-                if "language" in params:
-                    gen_kwargs["language"] = clean_lang
-                elif "lang" in params:
-                    gen_kwargs["lang"] = clean_lang
-                else:
-                    gen_kwargs["language"] = clean_lang
-            except (TypeError, ValueError):
+            if "lang" in params and "language" not in params:
+                gen_kwargs["lang"] = clean_lang
+            else:
                 gen_kwargs["language"] = clean_lang
+
+        if deterministic:
+            if "position_temperature" in params:
+                gen_kwargs["position_temperature"] = 0.0
+            if "class_temperature" in params:
+                gen_kwargs["class_temperature"] = 0.0
+            if "generation_config" in params:
+                try:
+                    from omnivoice import OmniVoiceGenerationConfig
+
+                    gen_kwargs["generation_config"] = OmniVoiceGenerationConfig(
+                        position_temperature=0.0,
+                        class_temperature=0.0,
+                    )
+                except Exception:
+                    pass
+            elif "position_temperature" not in params and "generation_config" not in params:
+                gen_kwargs["position_temperature"] = 0.0
+                gen_kwargs["class_temperature"] = 0.0
+
         audio = model.generate(**gen_kwargs)
         return tensor_to_pcm16(audio)
     except HTTPException:
@@ -324,7 +444,7 @@ async def list_models():
 
 @app.get("/v1/voices")
 async def list_voices():
-    return {"voices": DYNAMIC_VOICES}
+    return {"voices": list_bank_profiles() + DYNAMIC_VOICES}
 
 
 @app.post("/v1/text-to-speech/{voice_id}/stream")
@@ -333,9 +453,18 @@ async def stream_tts(
     request: StreamTTSRequest,
     output_format: str = Query(default="pcm_24000"),
 ):
+    is_det = bool(
+        request.deterministic
+        if request.deterministic is not None
+        else (request.voice_settings.deterministic if request.voice_settings else False)
+    )
     async with _get_gpu_semaphore():
         pcm_bytes = await asyncio.to_thread(
-            _synthesize_pcm, request.text, voice_id, language=request.language
+            _synthesize_pcm,
+            request.text,
+            voice_id,
+            language=request.language,
+            deterministic=is_det,
         )
     if output_format.startswith("wav"):
         return Response(content=pcm_to_wav_bytes(pcm_bytes, SAMPLE_RATE), media_type="audio/wav")
@@ -355,9 +484,18 @@ async def stream_tts(
 async def openai_speech(request: OpenAITTSRequest):
     resolved_text = request.input or request.text
     resolved_voice = request.voice or request.voice_id or "auto"
+    is_det = bool(
+        request.deterministic
+        if request.deterministic is not None
+        else (request.voice_settings.deterministic if request.voice_settings else False)
+    )
     async with _get_gpu_semaphore():
         pcm_bytes = await asyncio.to_thread(
-            _synthesize_pcm, resolved_text, resolved_voice, language=request.language
+            _synthesize_pcm,
+            resolved_text,
+            resolved_voice,
+            language=request.language,
+            deterministic=is_det,
         )
     if request.response_format.lower() == "pcm":
         return Response(

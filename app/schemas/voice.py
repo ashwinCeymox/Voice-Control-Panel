@@ -9,12 +9,18 @@ class VoiceSettings(BaseModel):
     speed: float = Field(
         default=1.0, ge=0.25, le=4.0, description="Playback speed multiplier"
     )
+    deterministic: bool = Field(
+        default=False,
+        description="Use deterministic decoding (position_temperature=0) where supported",
+    )
 
 
 class Voice(BaseModel):
     voice_id: str
     name: str
     category: str = "premade"
+    gender: Optional[str] = None
+    language: Optional[str] = None
     settings: Optional[VoiceSettings] = None
 
 
