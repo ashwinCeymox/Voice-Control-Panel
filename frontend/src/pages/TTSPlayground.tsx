@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Play, Square, RefreshCw, Volume2, AlertCircle, Search, ChevronDown } from 'lucide-react';
+import { Play, Square, RefreshCw, Volume2, AlertCircle, Search, ChevronDown, Download } from 'lucide-react';
 import { StreamingPCMPlayer } from '../audio/pcmPlayer';
+import { buildWavFromPcmChunks, formatWavFilename, parseSampleRateFromHeaders } from '../audio/wav';
 import { Voice } from '../types/api';
 import { fetchWithAuth } from '../api/client';
 import { formatLanguageLabel, isFreeLanguageEngine, normalizeLangToIso } from '../utils/languageNames';
@@ -31,6 +32,28 @@ export const TTSPlayground: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   const [player] = useState(() => new StreamingPCMPlayer(24000));
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const recordedChunksRef = useRef<Uint8Array[]>([]);
+  const [canDownload, setCanDownload] = useState<boolean>(false);
+  const [downloadSampleRate, setDownloadSampleRate] = useState<number>(24000);
+  const [firstAudioMs, setFirstAudioMs] = useState<number | null>(null);
+
+  const clearRecordedAudio = () => {
+    recordedChunksRef.current = [];
+    setCanDownload(false);
+  };
+
+  useEffect(() => {
+    clearRecordedAudio();
+  }, [selectedModel, voiceId, selectedLanguage, speed, text]);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      player.stop();
+      recordedChunksRef.current = [];
+    };
+  }, [player]);
 
   useEffect(() => {
     fetchTTSOptions();
@@ -190,7 +213,16 @@ export const TTSPlayground: React.FC = () => {
 
   const handleSynthesize = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!text.trim() || loading) return;
+    if (!text.trim()) return;
+
+    abortControllerRef.current?.abort();
+    player.stop();
+    clearRecordedAudio();
+    setFirstAudioMs(null);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const reqStart = performance.now();
 
     const activeVoice = (voiceId || (voices.length > 0 ? voices[0].voice_id : 'af_heart')).trim() || 'af_heart';
 
@@ -200,6 +232,7 @@ export const TTSPlayground: React.FC = () => {
 
       const res = await fetchWithAuth(`/v1/text-to-speech/${encodeURIComponent(activeVoice)}/stream`, {
         method: 'POST',
+        signal: controller.signal,
         body: JSON.stringify({
           text,
           model_id: selectedModel || undefined,
@@ -237,17 +270,67 @@ export const TTSPlayground: React.FC = () => {
         throw new Error('Received unexpected HTML response instead of audio stream. Check gateway routing.');
       }
 
-      const rawPcm = await res.arrayBuffer();
-      player.feed(rawPcm);
+      const sr = parseSampleRateFromHeaders(res.headers);
+      setDownloadSampleRate(sr);
+
+      const reader = res.body?.getReader();
+      if (!reader) {
+        throw new Error('Response stream is unavailable');
+      }
+
+      let gotFirstChunk = false;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          if (!gotFirstChunk) {
+            gotFirstChunk = true;
+            setFirstAudioMs(Math.round(performance.now() - reqStart));
+          }
+          recordedChunksRef.current.push(value);
+          player.feed(value);
+        }
+      }
+
+      if (!controller.signal.aborted && recordedChunksRef.current.length > 0) {
+        setCanDownload(true);
+      }
     } catch (err: unknown) {
+      clearRecordedAudio();
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Error generating speech');
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
   const handleStop = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     player.stop();
+    clearRecordedAudio();
+    setLoading(false);
+  };
+
+  const handleDownload = () => {
+    if (recordedChunksRef.current.length === 0) return;
+    const wavBytes = buildWavFromPcmChunks(recordedChunksRef.current, downloadSampleRate);
+    const blob = new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+    const url = URL.createObjectURL(blob);
+    const activeVoice = (voiceId || (voices.length > 0 ? voices[0].voice_id : 'default')).trim() || 'default';
+    const filename = formatWavFilename(selectedModel || 'tts', activeVoice);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   const getGenderBadge = (gender?: string) => {
@@ -541,12 +624,22 @@ export const TTSPlayground: React.FC = () => {
               >
                 <Square className="w-4 h-4" /> Stop Audio
               </button>
+
+              {canDownload && (
+                <button
+                  type="button"
+                  onClick={handleDownload}
+                  className="flex items-center gap-2 bg-slate-900 hover:bg-slate-800 border border-emerald-500/40 text-emerald-300 px-4 py-2.5 rounded-lg text-sm font-medium transition"
+                >
+                  <Download className="w-4 h-4" /> Download WAV
+                </button>
+              )}
             </div>
           </form>
 
           <div className="p-3 bg-slate-900/40 border border-slate-800/80 rounded-lg text-[11px] text-slate-500 flex items-center justify-between">
             <span>Audio Format: 24kHz Mono 16-bit Signed PCM</span>
-            <span>Stream latency: &lt;180ms</span>
+            <span>{firstAudioMs !== null ? `First audio: ${firstAudioMs} ms` : 'First audio: —'}</span>
           </div>
         </div>
       </div>

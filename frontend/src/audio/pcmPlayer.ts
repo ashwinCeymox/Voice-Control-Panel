@@ -18,6 +18,7 @@ export class StreamingPCMPlayer {
   private isPlaying: boolean = false;
   private readonly sampleRate: number = 24000;
   private activeSourceNodes: AudioBufferSourceNode[] = [];
+  private carryOverByte: number | null = null;
 
   constructor(sampleRate: number = 24000) {
     this.sampleRate = sampleRate;
@@ -56,8 +57,34 @@ export class StreamingPCMPlayer {
     this.initContext();
     if (!this.audioCtx || !this.analyserNode) return;
 
-    const buffer = chunk instanceof Uint8Array ? chunk.buffer : chunk;
-    const int16Array = new Int16Array(buffer);
+    const incoming =
+      chunk instanceof Uint8Array
+        ? new Uint8Array(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength))
+        : new Uint8Array(chunk);
+    if (incoming.byteLength === 0) return;
+
+    let combined: Uint8Array;
+    if (this.carryOverByte !== null) {
+      combined = new Uint8Array(1 + incoming.byteLength);
+      combined[0] = this.carryOverByte;
+      combined.set(incoming, 1);
+      this.carryOverByte = null;
+    } else {
+      combined = incoming;
+    }
+
+    let usableLen = combined.byteLength;
+    if (usableLen % 2 === 1) {
+      this.carryOverByte = combined[usableLen - 1];
+      usableLen -= 1;
+    }
+    if (usableLen === 0) return;
+
+    const alignedBuffer = combined.buffer.slice(
+      combined.byteOffset,
+      combined.byteOffset + usableLen
+    );
+    const int16Array = new Int16Array(alignedBuffer);
     const numSamples = int16Array.length;
     if (numSamples === 0) return;
 
@@ -114,6 +141,7 @@ export class StreamingPCMPlayer {
       }
     }
     this.activeSourceNodes = [];
+    this.carryOverByte = null;
     if (this.audioCtx) {
       this.nextPlayTime = this.audioCtx.currentTime;
     }
