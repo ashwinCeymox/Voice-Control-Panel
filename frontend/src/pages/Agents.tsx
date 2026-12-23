@@ -1067,6 +1067,9 @@ export const AgentsPage: React.FC = () => {
                         <option value="kokoro">Kokoro (kokoro)</option>
                       )}
                     </select>
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      Default language routing: ml / hi / en → Maya 2 (streaming), ar → OmniVoice (profiles). Explicit selection overrides.
+                    </p>
                   </div>
                   <div>
                     <label className="text-[11px] text-slate-400 block mb-1">Voice Picker</label>

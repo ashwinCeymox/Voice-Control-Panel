@@ -25,6 +25,9 @@ def resolve_omnivoice_engine(engine_source: Optional[str] = None) -> Tuple[str, 
     return raw, OMNIVOICE_ENGINE_SOURCES[raw]
 
 
+MAYA2_PYTHON_DEFAULT = os.environ.get("MAYA2_PYTHON", "/agent/maya2/.venv/bin/python")
+MAYA2_LANGUAGES = ["ml", "hi", "en", "ta", "te", "kn", "bn", "gu", "mr", "or", "pa", "as"]
+
 PYTORCH_MODELS: Dict[str, Dict[str, Any]] = {
     "omnivoice": {
         "hf_repo": "k2-fsa/OmniVoice",
@@ -33,6 +36,16 @@ PYTORCH_MODELS: Dict[str, Dict[str, Any]] = {
         "default_engine": "pypi",
         "backend": "omnivoice",
         "sample_rate": 24000,
+    },
+    "maya2": {
+        "hf_repo": "maya-research/maya2-native",
+        "pip_package": "",
+        "backend": "maya2",
+        "server_module": "tools.load_tts.backends.maya2_server",
+        "python_executable": MAYA2_PYTHON_DEFAULT,
+        "setup_script": "scripts/setup_maya2_spike.sh",
+        "sample_rate": 24000,
+        "languages": MAYA2_LANGUAGES,
     },
 }
 
@@ -80,6 +93,10 @@ def resolve_pytorch_model(model_or_repo: str) -> Optional[Tuple[str, Dict[str, A
     lower = raw.lower()
     if lower in PYTORCH_MODELS:
         return lower, PYTORCH_MODELS[lower]
+    for name, cfg in PYTORCH_MODELS.items():
+        repo_short = cfg["hf_repo"].split("/", 1)[-1].lower()
+        if lower == repo_short:
+            return name, cfg
     try:
         repo_id = parse_repo_id(raw)
         for name, cfg in PYTORCH_MODELS.items():

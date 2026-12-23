@@ -5,7 +5,7 @@ import base64
 import json
 import logging
 import time
-from typing import AsyncGenerator, Dict, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 import httpx
 import websockets
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
@@ -284,6 +284,37 @@ class LocalTTSClient:
                 )
             raise ProviderUnavailableError("local-tts", details=err_msg)
 
+    def _resolve_loadtts_port(self, model_id: str) -> int:
+        """Resolve the running port for a loadtts:<name> model from models/tts/registry.json."""
+        import json as _json
+        from pathlib import Path as _Path
+
+        model_name = model_id.split(":", 1)[1] if ":" in model_id else model_id
+        registry_path = _Path("models/tts/registry.json")
+        if not registry_path.is_file():
+            raise ProviderUnavailableError("load-tts", details="registry.json not found")
+
+        reg = _json.loads(registry_path.read_text(encoding="utf-8"))
+        entry = reg.get(model_name) or next(
+            (v for k, v in reg.items() if k.lower() == model_name.lower()), None
+        )
+        if not entry or entry.get("status") != "running" or not entry.get("port"):
+            raise ProviderUnavailableError(
+                "load-tts", details=f"Model '{model_name}' is not running"
+            )
+        return int(entry["port"])
+
+    @staticmethod
+    def _extract_error_detail(resp: httpx.Response, raw_body: Optional[bytes] = None) -> str:
+        text = raw_body.decode("utf-8", errors="replace") if raw_body is not None else resp.text
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict) and "detail" in data:
+                return str(data["detail"])
+        except Exception:
+            pass
+        return text or f"HTTP {resp.status_code}"
+
     async def _synthesize_loadtts(
         self,
         text: str,
@@ -294,25 +325,9 @@ class LocalTTSClient:
         deterministic: bool = False,
     ) -> bytes:
         """Synthesize via a load-tts model running on its own port."""
-        import json as _json
-        from pathlib import Path as _Path
+        from fastapi import HTTPException
 
-        model_name = model_id.split(":", 1)[1] if ":" in model_id else model_id
-        registry_path = _Path("models/tts/registry.json")
-        if not registry_path.is_file():
-            raise ProviderUnavailableError("load-tts", details=f"registry.json not found")
-
-        reg = _json.loads(registry_path.read_text(encoding="utf-8"))
-        # Case-insensitive lookup (registry keys preserve original case)
-        entry = reg.get(model_name) or next(
-            (v for k, v in reg.items() if k.lower() == model_name.lower()), None
-        )
-        if not entry or entry.get("status") != "running" or not entry.get("port"):
-            raise ProviderUnavailableError(
-                "load-tts", details=f"Model '{model_name}' is not running"
-            )
-
-        port = entry["port"]
+        port = self._resolve_loadtts_port(model_id)
         url = f"http://127.0.0.1:{port}/v1/audio/speech"
         payload: Dict[str, object] = {
             "input": text,
@@ -331,12 +346,76 @@ class LocalTTSClient:
                 resp = await client.post(url, json=payload)
                 if resp.status_code == 200:
                     return resp.content
-                logger.error("load-tts HTTP error %d: %s", resp.status_code, resp.text)
-                raise ProviderUnavailableError("load-tts", details=resp.text)
+                detail = self._extract_error_detail(resp)
+                if 400 <= resp.status_code < 500:
+                    raise HTTPException(status_code=resp.status_code, detail=detail)
+                logger.error("load-tts HTTP error %d: %s", resp.status_code, detail)
+                raise ProviderUnavailableError("load-tts", details=detail)
+        except HTTPException:
+            raise
         except httpx.TimeoutException:
             raise ProviderTimeoutError("load-tts")
         except httpx.RequestError as exc:
             raise ProviderUnavailableError("load-tts", details=str(exc))
+
+    async def stream_http_loadtts(
+        self,
+        text: str,
+        model_id: str,
+        voice_id: str = "default",
+        speed: float = 1.0,
+        language: Optional[str] = None,
+    ) -> AsyncGenerator[bytes, None]:
+        """Stream raw PCM chunks from a load-tts backend via HTTP chunked streaming.
+
+        Opens the upstream request before yielding so 4xx errors raise HTTPException
+        before the caller commits HTTP 200 headers.
+        """
+        from fastapi import HTTPException
+
+        port = self._resolve_loadtts_port(model_id)
+        target_voice = voice_id or "default"
+        url = f"http://127.0.0.1:{port}/v1/text-to-speech/{target_voice}/stream"
+        payload: Dict[str, object] = {
+            "text": text,
+            "model_id": model_id,
+            "voice_settings": {"speed": speed},
+        }
+        if language and language.strip():
+            payload["language"] = language.strip()
+
+        timeout_cfg = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
+        client = httpx.AsyncClient(timeout=timeout_cfg)
+        stream_ctx = client.stream("POST", url, json=payload)
+        try:
+            resp = await stream_ctx.__aenter__()
+        except httpx.TimeoutException:
+            await client.aclose()
+            raise ProviderTimeoutError("load-tts")
+        except httpx.RequestError as exc:
+            await client.aclose()
+            raise ProviderUnavailableError("load-tts", details=str(exc))
+
+        if resp.status_code != 200:
+            raw = await resp.aread()
+            detail = self._extract_error_detail(resp, raw)
+            status = resp.status_code
+            await stream_ctx.__aexit__(None, None, None)
+            await client.aclose()
+            if 400 <= status < 500:
+                raise HTTPException(status_code=status, detail=detail)
+            raise ProviderUnavailableError("load-tts", details=detail)
+
+        async def _iter_chunks() -> AsyncGenerator[bytes, None]:
+            try:
+                async for chunk in resp.aiter_bytes():
+                    if chunk:
+                        yield chunk
+            finally:
+                await stream_ctx.__aexit__(None, None, None)
+                await client.aclose()
+
+        return _iter_chunks()
 
     async def _list_voices_loadtts(self, model_id: str) -> List[Voice]:
         """Fetch voices from a load-tts model running on its own port."""
@@ -383,6 +462,7 @@ class LocalTTSClient:
         voice_id: Optional[str] = None,
         model_id: Optional[str] = None,
         speed: float = 1.0,
+        language: Optional[str] = None,
     ) -> AsyncGenerator[bytes, None]:
         """Upstream WebSocket speech synthesis streaming raw PCM chunks with HTTP fallback."""
         target_voice = voice_id or settings.LOCAL_TTS_VOICE_ID
@@ -395,9 +475,15 @@ class LocalTTSClient:
                 fallback_voice,
                 target_model,
             )
+        is_loadtts = bool(target_model and target_model.lower().startswith("loadtts:"))
         gate = await get_tts_gate(target_model)
         async with gate:
-            ws_url = f"{self.ws_base_url}/v1/text-to-speech/{target_voice}/stream-input?model_id={target_model}"
+            if is_loadtts:
+                port = self._resolve_loadtts_port(target_model)
+                lang_qs = f"?language={language.strip()}" if (language and language.strip()) else ""
+                ws_url = f"ws://127.0.0.1:{port}/v1/text-to-speech/{target_voice}/stream-input{lang_qs}"
+            else:
+                ws_url = f"{self.ws_base_url}/v1/text-to-speech/{target_voice}/stream-input?model_id={target_model}"
 
             buffered_text: List[str] = []
             yielded_any_pcm = False
@@ -416,9 +502,10 @@ class LocalTTSClient:
                             async for chunk in text_generator:
                                 buffered_text.append(chunk)
                                 if chunk.strip():
-                                    await ws.send(
-                                        json.dumps({"text": chunk, "flush": True})
-                                    )
+                                    msg_obj: Dict[str, Any] = {"text": chunk, "flush": True}
+                                    if language and language.strip():
+                                        msg_obj["language"] = language.strip()
+                                    await ws.send(json.dumps(msg_obj))
                             # Send End of Stream (EOS)
                             await ws.send(json.dumps({"text": ""}))
                         except asyncio.CancelledError:
@@ -469,6 +556,7 @@ class LocalTTSClient:
                                 voice_id=target_voice,
                                 model_id=target_model,
                                 speed=speed,
+                                language=language,
                                 _gate_already_held=True,
                             )
                             if fallback_pcm:
@@ -494,6 +582,7 @@ class LocalTTSClient:
                                 voice_id=target_voice,
                                 model_id=target_model,
                                 speed=speed,
+                                language=language,
                                 _gate_already_held=True,
                             )
                             if fallback_pcm:

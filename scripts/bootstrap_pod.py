@@ -229,6 +229,59 @@ def main() -> int:
             _save_registry(reg)
             print(f"[FIXED] Step 5: set OmniVoice ({ov_key!r}) engine_source to 'pypi'")
 
+    # 5b. Validate persistent voice_bank/ + local models/tts/voices/
+    from tools.load_tts.voice_bank import list_bank_profiles
+
+    profiles = list_bank_profiles()
+    recorded_in_repo = [
+        p["profile_id"]
+        for p in profiles
+        if p.get("source") == "recorded" and str(p.get("ref_dir", "")).startswith("voice_bank")
+    ]
+    if recorded_in_repo:
+        print(f"[WARN]  Step 5b: recorded voice(s) found in repo voice_bank/: {recorded_in_repo} (move to models/tts/voices/!)")
+    else:
+        print(f"[OK]    Step 5b: {len(profiles)} voice bank profile(s) available")
+
+    # 5c. Maya 2 isolated venv (/agent/maya2/.venv) + registration
+    maya_py = Path(os.environ.get("MAYA2_PYTHON", "/agent/maya2/.venv/bin/python"))
+    maya_ready = False
+    if maya_py.is_file():
+        chk = subprocess.run([str(maya_py), "-c", "import torch, maya3"], capture_output=True, text=True, check=False)
+        maya_ready = chk.returncode == 0
+
+    if not maya_ready:
+        setup_sh = Path("scripts/setup_maya2_spike.sh")
+        if setup_sh.is_file():
+            print("[INFO]  Step 5c: Setting up Maya 2 isolated venv (note: maya-research/maya2-native weights are ~5 GB on first use)...")
+            r_maya = subprocess.run(["bash", str(setup_sh)], check=False)
+            maya_ready = r_maya.returncode == 0
+            if not maya_ready:
+                print("[FAIL]  Step 5c: scripts/setup_maya2_spike.sh failed")
+                failed = True
+        else:
+            print("[WARN]  Step 5c: scripts/setup_maya2_spike.sh not found; skipping Maya 2 setup")
+
+    if maya_ready:
+        reg = _load_registry()
+        maya_key = next(
+            (k for k, v in reg.items() if "maya2" in k.lower() or "maya2" in str(v.get("repo_id", "")).lower()),
+            None,
+        )
+        if maya_key:
+            print(f"[OK]    Step 5c: Maya 2 already registered as {maya_key!r}")
+        else:
+            print("[INFO]  Step 5c: Registering maya-research/maya2-native (~5 GB download on first start)...")
+            r_madd = subprocess.run(
+                [sys.executable, "-m", "tools.load_tts", "add", "maya-research/maya2-native", "--backend", "pytorch", "-y"],
+                check=False,
+            )
+            if r_madd.returncode == 0:
+                print("[FIXED] Step 5c: registered Maya 2 as 'maya2-native'")
+            else:
+                print("[FAIL]  Step 5c: `tools.load_tts add maya-research/maya2-native` failed")
+                failed = True
+
     # 6. Restart reminder (never start/stop/kill by port)
     if needs_local_tts_restart:
         print("[INFO]  Step 6: local-tts files/venv changed. If local-tts is already running, restart it by PID via your stack script before testing.")

@@ -11,6 +11,7 @@ import wave
 import numpy as np
 
 VOICES_ROOT = Path("models/tts/voices")
+REPO_VOICE_BANK_ROOT = Path("voice_bank")
 AUDITION_DIR_NAME = "_audition"
 PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 TARGET_SAMPLE_RATE = 24000
@@ -36,35 +37,52 @@ def get_profile_dir(profile_id: str, voices_root: Path = VOICES_ROOT) -> Path:
     return voices_root / pid
 
 
-def list_bank_profiles(voices_root: Path = VOICES_ROOT) -> List[Dict[str, Any]]:
-    """Discover all valid voice profiles under models/tts/voices/."""
-    if not voices_root.is_dir():
-        return []
-    profiles: List[Dict[str, Any]] = []
-    for entry in sorted(voices_root.iterdir()):
-        if not entry.is_dir():
+def resolve_profile_dir(
+    profile_id: str,
+    voices_root: Path = VOICES_ROOT,
+    repo_root: Path = REPO_VOICE_BANK_ROOT,
+) -> Path:
+    """Resolve a profile directory, preferring local models/tts/voices/ over repo voice_bank/."""
+    pid = validate_profile_id(profile_id)
+    for base in (voices_root, repo_root):
+        candidate = base / pid
+        if (candidate / "ref.wav").is_file() and (candidate / "ref.txt").is_file():
+            return candidate
+    raise FileNotFoundError(f"Profile '{pid}' not found in {voices_root} or {repo_root}")
+
+
+def list_bank_profiles(
+    voices_root: Path = VOICES_ROOT,
+    repo_root: Path = REPO_VOICE_BANK_ROOT,
+) -> List[Dict[str, Any]]:
+    """Discover all valid voice profiles under voice_bank/ and models/tts/voices/."""
+    by_pid: Dict[str, Dict[str, Any]] = {}
+    for base in (repo_root, voices_root):
+        if not base.is_dir():
             continue
-        pid = entry.name
-        if pid.startswith("_") or pid.startswith("."):
-            continue
-        if not PROFILE_ID_RE.match(pid):
-            continue
-        ref_wav = entry / "ref.wav"
-        ref_txt = entry / "ref.txt"
-        if not ref_wav.is_file() or not ref_txt.is_file():
-            continue
-        meta: Dict[str, Any] = {}
-        meta_path = entry / "meta.json"
-        if meta_path.is_file():
-            try:
-                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    meta = loaded
-            except Exception:
-                pass
-        vid = f"profile:{pid}"
-        profiles.append(
-            {
+        for entry in sorted(base.iterdir()):
+            if not entry.is_dir():
+                continue
+            pid = entry.name
+            if pid.startswith("_") or pid.startswith("."):
+                continue
+            if not PROFILE_ID_RE.match(pid):
+                continue
+            ref_wav = entry / "ref.wav"
+            ref_txt = entry / "ref.txt"
+            if not ref_wav.is_file() or not ref_txt.is_file():
+                continue
+            meta: Dict[str, Any] = {}
+            meta_path = entry / "meta.json"
+            if meta_path.is_file():
+                try:
+                    loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        meta = loaded
+                except Exception:
+                    pass
+            vid = f"profile:{pid}"
+            by_pid[pid] = {
                 "voice_id": vid,
                 "id": vid,
                 "profile_id": pid,
@@ -75,9 +93,9 @@ def list_bank_profiles(voices_root: Path = VOICES_ROOT) -> List[Dict[str, Any]]:
                 "instruct": str(meta.get("instruct") or ""),
                 "source": str(meta.get("source") or "designed"),
                 "created_at": str(meta.get("created_at") or ""),
+                "ref_dir": str(entry),
             }
-        )
-    return profiles
+    return [by_pid[k] for k in sorted(by_pid.keys())]
 
 
 def resample_wav_to_24k_mono(src_wav: Path, dst_wav: Path) -> float:

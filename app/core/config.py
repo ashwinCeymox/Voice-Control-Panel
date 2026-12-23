@@ -2,7 +2,7 @@
 
 import json
 import os
-from typing import Any, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -38,6 +38,26 @@ class Settings(BaseSettings):
     LOCAL_TTS_MODEL: str = os.environ.get("LOCAL_TTS_MODEL", "kokoro")
     LOCAL_TTS_VOICE_ID: str = os.environ.get("LOCAL_TTS_VOICE_ID", "af_heart")
     LOCAL_TTS_SPEED: float = 1.0
+    TTS_LANGUAGE_ENGINE: Dict[str, str] = {
+        "ml": "loadtts:maya2-native",
+        "hi": "loadtts:maya2-native",
+        "en": "loadtts:maya2-native",
+        "ar": "loadtts:OmniVoice",
+    }
+
+    def resolve_tts_engine(
+        self, model_id: Optional[str] = None, language: Optional[str] = None
+    ) -> str:
+        """Return explicit model_id if set; otherwise route by language, falling back to LOCAL_TTS_MODEL."""
+        raw_model = (model_id or "").strip()
+        if raw_model and raw_model.lower() != "default":
+            return raw_model
+        if language and language.strip():
+            lang_key = language.strip().lower().split("-")[0].split("_")[0]
+            mapped = self.TTS_LANGUAGE_ENGINE.get(lang_key)
+            if mapped:
+                return mapped
+        return self.LOCAL_TTS_MODEL or "kokoro"
 
     # Streaming STT (sherpa-onnx / Moonshine)
     STT_PORT: int = 8088

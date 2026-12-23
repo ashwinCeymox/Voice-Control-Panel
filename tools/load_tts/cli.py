@@ -70,19 +70,47 @@ def _lookup_registry_entry(
     return None, None
 
 
-def _ensure_torch_in_interpreter() -> bool:
-    """Return True if current Python interpreter can import torch."""
-    try:
-        import importlib
+def _ensure_torch_in_interpreter(
+    python_executable: Optional[str] = None,
+    setup_script: Optional[str] = None,
+) -> bool:
+    """Return True if the target Python interpreter exists and can import torch."""
+    if not python_executable or python_executable == sys.executable:
+        try:
+            import importlib
 
-        importlib.import_module("torch")
-        return True
-    except ImportError:
-        print(
-            "ERROR: This Python has no torch. Run load-tts with system Python "
-            "(/usr/bin/python3) or deactivate the venv."
-        )
+            importlib.import_module("torch")
+            return True
+        except ImportError:
+            print(
+                "ERROR: This Python has no torch. Run load-tts with system Python "
+                "(/usr/bin/python3) or deactivate the venv."
+            )
+            return False
+
+    py_path = Path(python_executable)
+    if not py_path.is_file():
+        hint = f" Run: bash {setup_script}" if setup_script else ""
+        print(f"ERROR: Python interpreter not found at {python_executable}.{hint}")
         return False
+
+    try:
+        res = subprocess.run(
+            [str(py_path), "-c", "import torch"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception as exc:
+        print(f"ERROR: Failed checking torch in {python_executable}: {exc}")
+        return False
+
+    if res.returncode != 0:
+        hint = f" Run: bash {setup_script}" if setup_script else ""
+        detail = (res.stderr or res.stdout or "").strip().splitlines()[-1:] or [""]
+        print(f"ERROR: 'import torch' failed in {python_executable} ({detail[0]}).{hint}")
+        return False
+    return True
 
 
 def _is_pid_alive(pid: Optional[int]) -> bool:
@@ -118,7 +146,10 @@ def cmd_add(args: argparse.Namespace) -> int:
     print(f"ONNX files : {len(info['onnx_files'])}")
 
     if backend == "pytorch":
-        if not _ensure_torch_in_interpreter():
+        pt_cfg = pt_match[1] if pt_match else {}
+        py_exec = pt_cfg.get("python_executable")
+        setup_script = pt_cfg.get("setup_script")
+        if not _ensure_torch_in_interpreter(py_exec, setup_script):
             return 1
         if not info["is_pytorch"] and not pt_match:
             print("ERROR: No PyTorch weights (.safetensors/.bin/.pt) found in repository.")
@@ -127,16 +158,16 @@ def cmd_add(args: argparse.Namespace) -> int:
         languages = (
             [x.strip() for x in args.languages.split(",") if x.strip()]
             if args.languages
-            else info["languages"]
+            else (info["languages"] or pt_cfg.get("languages") or [])
         )
         registry = _load_registry()
-        registry[model_name] = {
+        entry_data: Dict[str, Any] = {
             "repo_id": repo_id,
             "hf_repo": repo_id,
             "backend": "pytorch",
             "model_type": model_type or "pytorch",
-            "pip_package": pt_match[1]["pip_package"] if pt_match else "",
-            "sample_rate": pt_match[1]["sample_rate"] if pt_match else 24000,
+            "pip_package": pt_cfg.get("pip_package", ""),
+            "sample_rate": pt_cfg.get("sample_rate", 24000),
             "model_dir": str(target_dir),
             "languages": languages,
             "license": info["license"],
@@ -146,6 +177,13 @@ def cmd_add(args: argparse.Namespace) -> int:
             "status": "stopped",
             "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
+        if py_exec:
+            entry_data["python_executable"] = py_exec
+        if pt_cfg.get("server_module"):
+            entry_data["server_module"] = pt_cfg["server_module"]
+        if setup_script:
+            entry_data["setup_script"] = setup_script
+        registry[model_name] = entry_data
         _save_registry(registry)
         print(f"Registered PyTorch model. Run: python -m tools.load_tts start {model_name}")
         return 0
@@ -261,11 +299,11 @@ def cmd_start(args: argparse.Namespace) -> int:
                 "repo_id": repo_id,
                 "hf_repo": repo_id,
                 "backend": "pytorch",
-                "model_type": short.lower(),
-                "pip_package": "",
-                "sample_rate": 24000,
+                "model_type": cfg["backend"],
+                "pip_package": cfg.get("pip_package", ""),
+                "sample_rate": cfg.get("sample_rate", 24000),
                 "model_dir": str(MODELS_ROOT / short),
-                "languages": [],
+                "languages": cfg.get("languages", []),
                 "license": "unknown",
                 "size_mb": 0,
                 "port": None,
@@ -273,6 +311,12 @@ def cmd_start(args: argparse.Namespace) -> int:
                 "status": "stopped",
                 "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
+            if cfg.get("python_executable"):
+                entry["python_executable"] = cfg["python_executable"]
+            if cfg.get("server_module"):
+                entry["server_module"] = cfg["server_module"]
+            if cfg.get("setup_script"):
+                entry["setup_script"] = cfg["setup_script"]
             registry[target_name] = entry
             _save_registry(registry)
         else:
@@ -306,7 +350,11 @@ def cmd_start(args: argparse.Namespace) -> int:
     MODELS_ROOT.mkdir(parents=True, exist_ok=True)
     log_file = open(log_path, "ab")
     if backend == "pytorch":
-        if not _ensure_torch_in_interpreter():
+        pt_match = resolve_pytorch_model(entry.get("repo_id") or target_name)
+        pt_cfg = pt_match[1] if pt_match else {}
+        py_exec = entry.get("python_executable") or pt_cfg.get("python_executable") or sys.executable
+        setup_script = entry.get("setup_script") or pt_cfg.get("setup_script")
+        if not _ensure_torch_in_interpreter(py_exec, setup_script):
             return 1
         requested_engine = getattr(args, "engine", None)
         engine_source = (
@@ -315,19 +363,29 @@ def cmd_start(args: argparse.Namespace) -> int:
             or entry.get("engine_source")
             or "pypi"
         ).strip().lower()
-        if (entry.get("model_type") or "omnivoice") == "omnivoice":
+        model_type_str = (entry.get("model_type") or "omnivoice").lower()
+        if model_type_str == "omnivoice":
             engine_source, _ = resolve_omnivoice_engine(engine_source)
             entry["engine_source"] = engine_source
+        server_module = (
+            entry.get("server_module")
+            or pt_cfg.get("server_module")
+            or (
+                "tools.load_tts.backends.maya2_server"
+                if model_type_str == "maya2"
+                else "tools.load_tts.backends.pytorch_server"
+            )
+        )
         cmd = [
-            sys.executable,
+            py_exec,
             "-m",
-            "tools.load_tts.backends.pytorch_server",
+            server_module,
             "--model-name",
             target_name,
             "--hf-repo",
             entry.get("hf_repo") or entry["repo_id"],
             "--backend",
-            entry.get("model_type") or "omnivoice",
+            model_type_str,
             "--pip-package",
             entry.get("pip_package") or "",
             "--engine-source",

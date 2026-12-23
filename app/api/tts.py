@@ -4,6 +4,7 @@ import re
 import time
 from typing import Dict, Optional, Any
 from fastapi import APIRouter, Depends, Response, Body, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from app.core.config import settings
 from app.core.errors import PayloadTooLargeError
 from app.core.limits import tts_limiter
@@ -54,12 +55,7 @@ async def text_to_speech_stream(
     key: ApiKeyRecord = Depends(require_scope("tts")),
 ):
     target_voice = (voice_id or settings.LOCAL_TTS_VOICE_ID or "af_heart").strip() or "af_heart"
-    raw_model = (request.model_id or "").strip()
-    target_engine = (
-        settings.LOCAL_TTS_MODEL or "kokoro"
-        if raw_model.lower() in ("", "default")
-        else raw_model
-    )
+    target_engine = settings.resolve_tts_engine(request.model_id, request.language)
     is_avail, unavail_reason = await model_registry.probe_tts_engine(target_engine)
     if not is_avail:
         raise HTTPException(
@@ -88,6 +84,24 @@ async def text_to_speech_stream(
             key_id=key.id, backend="tts", max_concurrent=key.max_concurrent
         ) as lease:
             try:
+                if target_engine.lower().startswith("loadtts:"):
+                    stream_iter = await tts_client.stream_http_loadtts(
+                        text=request.text,
+                        model_id=target_engine,
+                        voice_id=target_voice,
+                        speed=speed,
+                        language=request.language,
+                    )
+                    headers = {
+                        "Content-Type": "audio/pcm;rate=24000;encoding=signed-int;bits=16",
+                        "x-audio-sample-rate": "24000",
+                        "x-audio-format": "s16le",
+                        "x-audio-channels": "1",
+                    }
+                    return StreamingResponse(
+                        stream_iter, media_type="audio/pcm", headers=headers
+                    )
+
                 pcm_bytes, fallback_voice = await tts_client.synthesize_http_with_meta(
                     text=request.text,
                     voice_id=target_voice,

@@ -419,7 +419,8 @@ async def voice_stream(
             tts_cfg = turn_agent.get("tts") or {}
             tts_voice_id = tts_cfg.get("voice_id")
             tts_speed = tts_cfg.get("speed")
-            tts_engine = tts_cfg.get("engine")
+            tts_language = tts_cfg.get("language") or (turn_agent.get("stt") or {}).get("language")
+            tts_engine = settings.resolve_tts_engine(tts_cfg.get("engine"), tts_language)
 
         turn_number = session_turn_count + 1
         turn_start_mono = time.monotonic()
@@ -641,6 +642,8 @@ async def voice_stream(
                         tts_kwargs["speed"] = tts_speed
                     if tts_engine:
                         tts_kwargs["model_id"] = tts_engine
+                    if tts_language:
+                        tts_kwargs["language"] = tts_language
 
                     async def repeat_gen():
                         yield repeat_msg
@@ -700,7 +703,10 @@ async def voice_stream(
             if llm_temperature is not None:
                 llm_kwargs["temperature"] = llm_temperature
 
-            chunker = TextChunker()
+            effective_tts_model = tts_engine or settings.LOCAL_TTS_MODEL or "kokoro"
+            is_maya_tts = "maya" in effective_tts_model.lower()
+            # Keep short-fragment merge (min_chars=20) for OmniVoice; Maya handles short text natively
+            chunker = TextChunker(min_chars=1 if is_maya_tts else 20)
             full_response_text = ""
             audio_started_sent = False
             llm_start_mono = time.monotonic()
@@ -710,11 +716,14 @@ async def voice_stream(
             tts_start_mono = time.monotonic()
             tts_ttfb_ms: Optional[float] = None
             tts_bytes_out = 0
+            tts_sentence_count = 0
+            tts_last_chunk_mono: Optional[float] = None
+            tts_max_gap_ms = 0.0
 
             from app.services.streaming_bridge_client import voice_signal_manager
             async with voice_signal_manager.track_voice_busy():
                 async def phrase_generator():
-                    nonlocal full_response_text, llm_ttfb_ms, llm_tokens, llm_end_mono
+                    nonlocal full_response_text, llm_ttfb_ms, llm_tokens, llm_end_mono, tts_sentence_count
                     try:
                         async for delta in orchestrator.llm.stream_tokens(
                             messages=llm_messages, **llm_kwargs
@@ -732,10 +741,24 @@ async def voice_stream(
                             # Feed chunker
                             ready_chunks = chunker.append(delta)
                             for chunk in ready_chunks:
+                                tts_sentence_count += 1
+                                logger.info(
+                                    "VOICE_TTS_SENTENCE engine=%s idx=%d chars=%d",
+                                    effective_tts_model,
+                                    tts_sentence_count,
+                                    len(chunk),
+                                )
                                 yield chunk
 
                         final_chunk = chunker.flush()
                         if final_chunk:
+                            tts_sentence_count += 1
+                            logger.info(
+                                "VOICE_TTS_SENTENCE engine=%s idx=%d chars=%d",
+                                effective_tts_model,
+                                tts_sentence_count,
+                                len(final_chunk),
+                            )
                             yield final_chunk
                         llm_end_mono = time.monotonic()
                     except Exception as llm_exc:
@@ -760,16 +783,25 @@ async def voice_stream(
                     tts_kwargs["speed"] = tts_speed
                 if tts_engine:
                     tts_kwargs["model_id"] = tts_engine
+                if tts_language:
+                    tts_kwargs["language"] = tts_language
 
                 try:
                     tts_start_mono = time.monotonic()
                     async for pcm_chunk in orchestrator.tts.stream_synthesis_ws(
                         phrase_generator(), **tts_kwargs
                     ):
+                        now_chunk_mono = time.monotonic()
+                        if tts_last_chunk_mono is not None:
+                            gap_ms = (now_chunk_mono - tts_last_chunk_mono) * 1000.0
+                            if gap_ms > tts_max_gap_ms:
+                                tts_max_gap_ms = gap_ms
+                        tts_last_chunk_mono = now_chunk_mono
+
                         if not audio_started_sent:
-                            tts_ttfb_ms = round((time.monotonic() - tts_start_mono) * 1000.0, 2)
+                            tts_ttfb_ms = round((now_chunk_mono - tts_start_mono) * 1000.0, 2)
                             if session_first_tts_ttfb_ms is None:
-                                session_first_tts_ttfb_ms = round((time.monotonic() - ws_connect_mono) * 1000.0, 2)
+                                session_first_tts_ttfb_ms = round((now_chunk_mono - ws_connect_mono) * 1000.0, 2)
                             await websocket.send_text(
                                 AudioStartedEvent(
                                     turn_id=turn_id,
@@ -784,6 +816,15 @@ async def voice_stream(
                         tts_bytes_out += len(pcm_chunk)
                         session_bytes_out += len(pcm_chunk)
                         await websocket.send_bytes(pcm_chunk)
+                    audio_ms = round((tts_bytes_out / 48000.0) * 1000.0, 1)
+                    logger.info(
+                        "VOICE_TTS_METRICS engine=%s chars=%d ttfa_ms=%.1f audio_ms=%.1f gap_ms=%.1f",
+                        effective_tts_model,
+                        len(full_response_text),
+                        tts_ttfb_ms or 0.0,
+                        audio_ms,
+                        tts_max_gap_ms,
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as tts_exc:

@@ -41,6 +41,7 @@ from tools.load_tts.voice_bank import (
     VOICES_ROOT,
     get_profile_dir,
     list_bank_profiles,
+    resolve_profile_dir,
     validate_profile_id,
 )
 
@@ -213,7 +214,13 @@ def _get_or_build_clone_prompt(
     voices_root: Optional[Path] = None,
 ) -> Tuple[Any, Path, str]:
     """Return (cached_prompt_or_None, ref_wav_path, ref_text) using a bounded 32-entry LRU."""
-    profile_dir = get_profile_dir(profile_id, voices_root=voices_root or VOICES_ROOT)
+    if voices_root is not None:
+        profile_dir = get_profile_dir(profile_id, voices_root=voices_root)
+    else:
+        try:
+            profile_dir = resolve_profile_dir(profile_id)
+        except FileNotFoundError:
+            profile_dir = get_profile_dir(profile_id, voices_root=VOICES_ROOT)
     ref_wav = profile_dir / "ref.wav"
     ref_txt = profile_dir / "ref.txt"
     if not ref_wav.is_file() or not ref_txt.is_file():
@@ -285,7 +292,13 @@ def resolve_omnivoice_mode(voice_id: str, voices_root: Optional[Path] = None) ->
             pid = validate_profile_id(raw_pid)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        pdir = get_profile_dir(pid, voices_root=voices_root or VOICES_ROOT)
+        if voices_root is not None:
+            pdir = get_profile_dir(pid, voices_root=voices_root)
+        else:
+            try:
+                pdir = resolve_profile_dir(pid)
+            except FileNotFoundError:
+                pdir = get_profile_dir(pid, voices_root=VOICES_ROOT)
         if not (pdir / "ref.wav").is_file() or not (pdir / "ref.txt").is_file():
             raise HTTPException(status_code=404, detail=f"Voice profile {pid!r} not found")
         return {"mode": "profile", "profile_id": pid}
