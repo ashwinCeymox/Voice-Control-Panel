@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MAYA_DIR="/agent/maya2"
+if [ -n "${POD_CACHE_DIR:-}" ]; then
+    export HF_HOME="${HF_HOME:-${POD_CACHE_DIR}/huggingface}"
+    MAYA_DIR="${POD_CACHE_DIR}/maya2"
+else
+    MAYA_DIR="/agent/maya2"
+fi
 REPO_DIR="${MAYA_DIR}/maya2-native"
 VENV_DIR="${MAYA_DIR}/.venv"
 REPO_URL="https://github.com/MayaResearch/maya2-native.git"
@@ -37,12 +42,12 @@ else
     echo "[OK] Isolated venv already exists at ${VENV_DIR}."
 fi
 
-echo "[INFO] Installing maya3[server] with CUDA 12.8 torch index inside ${VENV_DIR} ONLY..."
+echo "[INFO] Installing maya3[server], fastapi, uvicorn, numpy with CUDA 12.8 torch index inside ${VENV_DIR} ONLY..."
 "${VENV_DIR}/bin/pip" install --upgrade pip
-"${VENV_DIR}/bin/pip" install -e "${REPO_DIR}[server]" --extra-index-url https://download.pytorch.org/whl/cu128
+"${VENV_DIR}/bin/pip" install -e "${REPO_DIR}[server]" fastapi uvicorn numpy --extra-index-url https://download.pytorch.org/whl/cu128
 
-echo "=== Isolated venv PyTorch / CUDA check ==="
-"${VENV_DIR}/bin/python" -c "import torch; print('torch:', torch.__version__, 'cuda_available:', torch.cuda.is_available())"
+echo "=== Isolated venv PyTorch / CUDA / server check ==="
+"${VENV_DIR}/bin/python" -c "import torch, fastapi, uvicorn, numpy, maya3; print('torch:', torch.__version__, 'cuda_available:', torch.cuda.is_available())"
 
 echo "=== GPU memory AFTER Maya 2 setup ==="
 if command -v nvidia-smi >/dev/null 2>&1; then

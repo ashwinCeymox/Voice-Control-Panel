@@ -527,6 +527,112 @@ install_localai_engine() {
     fi
 }
 
+# Patch local-tts server/models.py if model_id still defaults to "kokoro"
+patch_local_tts_models_py() {
+    local local_tts_dir="$1"
+    local models_py="${local_tts_dir}/src/local_tts/server/models.py"
+    local venv_py="${local_tts_dir}/.venv/bin/python"
+    if [ ! -f "${models_py}" ] || [ ! -x "${venv_py}" ]; then
+        return 0
+    fi
+    if grep -Eq 'model_id[[:space:]]*:[[:space:]]*str[[:space:]]*=[[:space:]]*["'\'']kokoro["'\'']' "${models_py}"; then
+        log_info "Patching ${models_py} to require explicit model_id..."
+        "${venv_py}" -c "
+import pathlib, re, shutil
+p = pathlib.Path('${models_py}')
+bak = p.with_suffix('.py.bak')
+if not bak.exists():
+    shutil.copy2(p, bak)
+src = p.read_text(encoding='utf-8', errors='replace')
+patched = re.sub(r'(model_id\s*:\s*str)\s*=\s*[\"\x27]kokoro[\"\x27]', r'\1', src)
+p.write_text(patched, encoding='utf-8')
+" || log_warn "Could not patch ${models_py}"
+        log_ok "Patched ${models_py} (removed kokoro default)."
+    fi
+}
+
+# Ensure torchaudio base version matches torch base version inside local-tts .venv
+ensure_local_tts_torch_match() {
+    local local_tts_dir="$1"
+    local venv_py="${local_tts_dir}/.venv/bin/python"
+    if [ ! -x "${venv_py}" ]; then
+        return 0
+    fi
+
+    # Read versions from package metadata only (fast; does not import torch)
+    local meta_out=""
+    meta_out="$("${venv_py}" -c "
+import importlib.metadata as m
+def ver(pkg):
+    try:
+        return m.version(pkg)
+    except m.PackageNotFoundError:
+        return ''
+t = ver('torch')
+ta = ver('torchaudio')
+t_base = t.split('+', 1)[0]
+ta_base = ta.split('+', 1)[0]
+print(f'{t}|{t_base}|{ta}|{ta_base}')
+" 2>/dev/null || true)"
+
+    local t_ver t_base ta_ver ta_base
+    IFS='|' read -r t_ver t_base ta_ver ta_base <<< "${meta_out}"
+
+    if [ -z "${t_base}" ]; then
+        log_warn "torch metadata not found in ${local_tts_dir}/.venv; skipping torchaudio check."
+        return 0
+    fi
+
+    if [ "${t_base}" = "${ta_base}" ]; then
+        log_ok "local-tts torchaudio (${ta_ver}) matches torch (${t_ver})."
+        return 0
+    fi
+
+    log_warn "local-tts torch/torchaudio mismatch (torch=${t_ver}, torchaudio=${ta_ver:-missing}); aligning torchaudio to ${t_base}..."
+
+    local cuda_ver=""
+    cuda_ver="$("${venv_py}" -c "import torch; print(torch.version.cuda or '')" 2>/dev/null || true)"
+    local cu_tag="cpu"
+    if [ -n "${cuda_ver}" ] && [ "${cuda_ver}" != "None" ]; then
+        cu_tag="cu${cuda_ver//./}"
+    fi
+
+    local uv_bin=""
+    if command -v uv >/dev/null 2>&1; then
+        uv_bin="$(command -v uv)"
+    elif [ -x "${HOME}/.local/bin/uv" ]; then
+        uv_bin="${HOME}/.local/bin/uv"
+    elif [ -x "/usr/local/bin/uv" ]; then
+        uv_bin="/usr/local/bin/uv"
+    fi
+
+    local install_out=""
+    local install_rc=0
+    if [ -n "${uv_bin}" ]; then
+        install_out="$("${uv_bin}" pip install --python "${venv_py}" --no-deps --reinstall-package torchaudio --index-url "https://download.pytorch.org/whl/${cu_tag}" "torchaudio==${t_base}" 2>&1)" || install_rc=$?
+    else
+        install_out="$("${venv_py}" -m pip install --no-deps --force-reinstall --index-url "https://download.pytorch.org/whl/${cu_tag}" "torchaudio==${t_base}" 2>&1)" || install_rc=$?
+    fi
+
+    if [ "${install_rc}" -ne 0 ]; then
+        log_err "Failed to install torchaudio==${t_base} (${cu_tag}): ${install_out}"
+        return 0
+    fi
+
+    local verify_cmd="import torch, torchaudio"
+    if [ "${HAS_NVIDIA_GPU:-false}" = "true" ] || command -v nvidia-smi >/dev/null 2>&1; then
+        verify_cmd="import torch, torchaudio, qwen_tts"
+    fi
+    local verify_out=""
+    local verify_rc=0
+    verify_out="$("${venv_py}" -c "${verify_cmd}" 2>&1)" || verify_rc=$?
+    if [ "${verify_rc}" -ne 0 ]; then
+        log_err "local-tts verification (${verify_cmd}) failed: ${verify_out}"
+        return 0
+    fi
+    log_ok "Aligned torchaudio==${t_base} (${cu_tag}) and verified '${verify_cmd}'."
+}
+
 # 6. Setup local-tts engine (Kokoro via saghul/local-tts per localtts.md)
 install_local_tts_engine() {
     # On Linux, ensure audio phonemizer libraries (espeak-ng) are installed first
@@ -549,6 +655,10 @@ install_local_tts_engine() {
                      "${ARCH_DIR:-${ROOT_DIR}/arch}/local-tts/.venv/bin/local-tts"; do
         if [ -x "${candidate}" ]; then
             log_ok "Using resident local-tts engine at ${candidate}"
+            local resident_dir
+            resident_dir="$(cd "$(dirname "${candidate}")/../.." && pwd)"
+            ensure_local_tts_torch_match "${resident_dir}"
+            patch_local_tts_models_py "${resident_dir}"
             return 0
         fi
     done
@@ -621,23 +731,28 @@ install_local_tts_engine() {
         fi
 
         # 5. Install dependencies via uv sync (CUDA only when NVIDIA GPU present; CPU torch otherwise)
-        log_info "Installing local-tts dependencies via uv (per localtts.md)..."
+        log_info "Installing local-tts dependencies via uv (log: logs/local-tts-install.log)..."
+        mkdir -p "${ROOT_DIR}/logs"
+        local tts_install_log="${ROOT_DIR}/logs/local-tts-install.log"
         (
             cd "${target_tts_dir}"
             if [ "${HAS_NVIDIA_GPU:-false}" = "true" ] || command -v nvidia-smi >/dev/null 2>&1; then
-                if "${uv_bin}" sync --extra cuda >/dev/null 2>&1; then
+                if "${uv_bin}" sync --extra cuda >> "${tts_install_log}" 2>&1; then
                     log_ok "local-tts dependencies synced with CUDA extra."
                 else
-                    log_info "CUDA extra sync unavailable; syncing standard CPU backend..."
-                    UV_TORCH_BACKEND=cpu "${uv_bin}" sync >/dev/null 2>&1 || true
+                    log_warn "CUDA extra sync failed (see ${tts_install_log}); falling back to CPU backend (Qwen TTS may be unavailable)."
+                    UV_TORCH_BACKEND=cpu "${uv_bin}" sync >> "${tts_install_log}" 2>&1 || true
                 fi
             else
                 log_info "CPU-only host detected: syncing local-tts with UV_TORCH_BACKEND=cpu..."
-                UV_TORCH_BACKEND=cpu "${uv_bin}" sync >/dev/null 2>&1 || true
+                UV_TORCH_BACKEND=cpu "${uv_bin}" sync >> "${tts_install_log}" 2>&1 || true
             fi
             # Install hf_transfer to support fast Hugging Face downloads on RunPod
-            "${uv_bin}" pip install hf_transfer >/dev/null 2>&1 || true
+            "${uv_bin}" pip install hf_transfer >> "${tts_install_log}" 2>&1 || true
         )
+
+        ensure_local_tts_torch_match "${target_tts_dir}"
+        patch_local_tts_models_py "${target_tts_dir}"
 
         if [ -x "${target_tts_dir}/.venv/bin/local-tts" ]; then
             log_ok "local-tts engine installed and verified at ${target_tts_dir}/.venv/bin/local-tts"

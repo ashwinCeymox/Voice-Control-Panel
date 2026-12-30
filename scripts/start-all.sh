@@ -166,8 +166,12 @@ fi
 
 # 5. Start FastAPI Gateway on GATEWAY_HOST:GATEWAY_PORT
 log_info "Starting FastAPI Gateway on ${GATEWAY_HOST}:${GATEWAY_PORT}..."
-if command -v fuser >/dev/null 2>&1; then
-    fuser -k -9 "${GATEWAY_PORT}/tcp" 2>/dev/null || true
+if is_service_running "${PID_DIR}/gateway.pid"; then
+    GW_OLD_PID=$(cat "${PID_DIR}/gateway.pid" 2>/dev/null || true)
+    if [ -n "${GW_OLD_PID}" ]; then
+        kill "${GW_OLD_PID}" 2>/dev/null || true
+        sleep 1
+    fi
 fi
 (
     cd "${ROOT_DIR}"

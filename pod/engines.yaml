@@ -1,0 +1,54 @@
+# Declarative fresh-pod TTS engine & voice-bank manifest.
+# Used by scripts/bootstrap_pod.py. Adding a model later should only require
+# editing this file.
+
+engines:
+  qwen:
+    type: local-tts
+    port: 8880
+    venv_dir: /agent/local-tts
+    packages:
+      - qwen_tts
+    patch_models_py: true
+    test_synthesis:
+      text: "Hello, Qwen TTS check."
+      voice: ryan
+      model_id: qwen
+
+  OmniVoice:
+    type: load-tts
+    repo: k2-fsa/OmniVoice
+    backend: pytorch
+    engine_source: pypi
+    test_synthesis:
+      text: "Hello, OmniVoice check."
+      voice: auto
+      language: en
+
+  maya2-native:
+    type: load-tts
+    repo: maya-research/maya2-native
+    backend: pytorch
+    venv: /agent/maya2/.venv
+    setup_script: scripts/setup_maya2_spike.sh
+    extra_packages:
+      - fastapi
+      - uvicorn
+      - numpy
+    required_imports:
+      - torch
+      - fastapi
+      - uvicorn
+      - numpy
+      - maya3
+    download_notice: "~4.7 GB"
+    test_synthesis:
+      text: "Hello, Maya 2 check."
+      voice: Ahana
+      language: en
+
+# Designed (synthetic) voice profiles committed in voice_bank/ that should be
+# present and valid on every fresh pod. Never add recorded real-person voices here.
+voice_bank:
+  source_dir: voice_bank
+  profiles: []

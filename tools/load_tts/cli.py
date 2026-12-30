@@ -395,7 +395,12 @@ def cmd_start(args: argparse.Namespace) -> int:
             "--port",
             str(port),
         ]
-        wait_s = 180.0
+        wait_s = float(
+            getattr(args, "wait_timeout", None)
+            or os.environ.get("LOAD_TTS_START_TIMEOUT")
+            or entry.get("start_timeout_s")
+            or (420.0 if model_type_str == "maya2" else 180.0)
+        )
     else:
         cmd = [
             sys.executable,
@@ -754,6 +759,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=list(OMNIVOICE_ENGINE_SOURCES.keys()),
         default=None,
         help="OmniVoice package source (pypi or fork; overrides OMNIVOICE_ENGINE)",
+    )
+    p_start.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=None,
+        help="Seconds to wait for server /health readiness (default: 420 for maya2, 180 otherwise)",
     )
     p_start.set_defaults(func=cmd_start)
 

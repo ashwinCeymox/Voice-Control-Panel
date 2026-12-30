@@ -25,7 +25,11 @@ def resolve_omnivoice_engine(engine_source: Optional[str] = None) -> Tuple[str, 
     return raw, OMNIVOICE_ENGINE_SOURCES[raw]
 
 
-MAYA2_PYTHON_DEFAULT = os.environ.get("MAYA2_PYTHON", "/agent/maya2/.venv/bin/python")
+MAYA2_PYTHON_DEFAULT = os.environ.get("MAYA2_PYTHON") or (
+    f"{os.environ['POD_CACHE_DIR']}/maya2/.venv/bin/python"
+    if os.environ.get("POD_CACHE_DIR")
+    else "/agent/maya2/.venv/bin/python"
+)
 MAYA2_LANGUAGES = ["ml", "hi", "en", "ta", "te", "kn", "bn", "gu", "mr", "or", "pa", "as"]
 
 PYTORCH_MODELS: Dict[str, Dict[str, Any]] = {
