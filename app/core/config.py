@@ -38,12 +38,7 @@ class Settings(BaseSettings):
     LOCAL_TTS_MODEL: str = os.environ.get("LOCAL_TTS_MODEL", "kokoro")
     LOCAL_TTS_VOICE_ID: str = os.environ.get("LOCAL_TTS_VOICE_ID", "af_heart")
     LOCAL_TTS_SPEED: float = 1.0
-    TTS_LANGUAGE_ENGINE: Dict[str, str] = {
-        "ml": "loadtts:maya2-native",
-        "hi": "loadtts:maya2-native",
-        "en": "loadtts:maya2-native",
-        "ar": "loadtts:OmniVoice",
-    }
+    TTS_LANGUAGE_ENGINE: Dict[str, str] = {}
 
     def resolve_tts_engine(
         self, model_id: Optional[str] = None, language: Optional[str] = None

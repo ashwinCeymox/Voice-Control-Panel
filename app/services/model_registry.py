@@ -54,6 +54,50 @@ def _resolve_tts_languages(model_id: str) -> List[str]:
     return ["en"]
 
 
+_LANG_ALIASES: Dict[str, str] = {
+    "english": "en",
+    "chinese": "zh",
+    "mandarin": "zh",
+    "japanese": "ja",
+    "korean": "ko",
+    "german": "de",
+    "french": "fr",
+    "russian": "ru",
+    "portuguese": "pt",
+    "spanish": "es",
+    "italian": "it",
+    "beijing_dialect": "zh",
+    "sichuan_dialect": "zh",
+    "malayalam": "ml",
+    "hindi": "hi",
+    "arabic": "ar",
+}
+
+
+def _norm_lang_code(lang: str) -> str:
+    raw = (lang or "").strip().lower()
+    if raw in _LANG_ALIASES:
+        return _LANG_ALIASES[raw]
+    return raw.split("-", 1)[0].split("_", 1)[0]
+
+
+def is_tts_language_supported(model_id: str, language: Optional[str]) -> Tuple[bool, List[str]]:
+    """Return (supported, display_languages) for built-in local-tts engines."""
+    supported = _resolve_tts_languages(model_id)
+    if not language or not language.strip():
+        return True, supported
+    req = language.strip().lower()
+    if req in ("auto", "multilingual"):
+        return True, supported
+    req_norm = _norm_lang_code(req)
+    supported_norms = {
+        _norm_lang_code(s)
+        for s in supported
+        if s.strip().lower() != "auto"
+    }
+    return (req_norm in supported_norms), supported
+
+
 class ModelRegistryService:
     def __init__(self):
         self._lock = asyncio.Lock()

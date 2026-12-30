@@ -56,6 +56,24 @@ async def text_to_speech_stream(
 ):
     target_voice = (voice_id or settings.LOCAL_TTS_VOICE_ID or "af_heart").strip() or "af_heart"
     target_engine = settings.resolve_tts_engine(request.model_id, request.language)
+    if target_engine.lower().startswith("loadtts:"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"TTS engine '{target_engine}' is not installed on this deployment.",
+        )
+
+    from app.services.model_registry import is_tts_language_supported
+
+    lang_ok, supported_langs = is_tts_language_supported(target_engine, request.language)
+    if not lang_ok:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"TTS engine '{target_engine}' does not support language '{request.language}'. "
+                f"Supported: {', '.join(supported_langs)}"
+            ),
+        )
+
     is_avail, unavail_reason = await model_registry.probe_tts_engine(target_engine)
     if not is_avail:
         raise HTTPException(
