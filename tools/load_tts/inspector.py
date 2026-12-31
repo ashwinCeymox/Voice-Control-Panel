@@ -31,6 +31,7 @@ MAYA2_PYTHON_DEFAULT = os.environ.get("MAYA2_PYTHON") or (
     else "/agent/maya2/.venv/bin/python"
 )
 MAYA2_LANGUAGES = ["ml", "hi", "en", "ta", "te", "kn", "bn", "gu", "mr", "or", "pa", "as"]
+PARLER_PYTHON_DEFAULT = os.environ.get("PARLER_PYTHON") or "/agent/parler/.venv/bin/python"
 
 PYTORCH_MODELS: Dict[str, Dict[str, Any]] = {
     "omnivoice": {
@@ -50,6 +51,16 @@ PYTORCH_MODELS: Dict[str, Dict[str, Any]] = {
         "setup_script": "scripts/setup_maya2_spike.sh",
         "sample_rate": 24000,
         "languages": MAYA2_LANGUAGES,
+    },
+    "parler": {
+        "hf_repo": "ai4bharat/indic-parler-tts",
+        "pip_package": "",
+        "backend": "parler",
+        "server_module": "tools.load_tts.backends.parler_server",
+        "python_executable": PARLER_PYTHON_DEFAULT,
+        "setup_script": "scripts/setup_parler_test.sh",
+        "sample_rate": 24000,
+        "languages": ["ml", "en", "hi"],
     },
 }
 

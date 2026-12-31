@@ -399,7 +399,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             getattr(args, "wait_timeout", None)
             or os.environ.get("LOAD_TTS_START_TIMEOUT")
             or entry.get("start_timeout_s")
-            or (420.0 if model_type_str == "maya2" else 180.0)
+            or (420.0 if model_type_str in ("maya2", "parler") else 180.0)
         )
     else:
         cmd = [
@@ -764,7 +764,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--wait-timeout",
         type=float,
         default=None,
-        help="Seconds to wait for server /health readiness (default: 420 for maya2, 180 otherwise)",
+        help="Seconds to wait for server /health readiness (default: 420 for maya2/parler, 180 otherwise)",
     )
     p_start.set_defaults(func=cmd_start)
 
